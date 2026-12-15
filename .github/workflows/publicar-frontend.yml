@@ -1,0 +1,42 @@
+name: Publicar frontend v3
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extrair pacote para a raiz
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/pacote
+          mkdir -p /tmp/pacote
+          unzip -o nosso-financeiro-v3-github-pages.zip -d /tmp/pacote
+          find /tmp/pacote -maxdepth 3 -print
+          src=/tmp/pacote
+          if [ ! -f "$src/index.html" ]; then
+            encontrado=$(find /tmp/pacote -name index.html -print -quit)
+            test -n "$encontrado"
+            src=$(dirname "$encontrado")
+          fi
+          cp -a "$src"/. ./
+          rm -rf __MACOSX .DS_Store
+          rm -f nosso-financeiro-v3-github-pages.zip
+          rm -f .github/workflows/publicar-frontend.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+          ls -la
+          test -f index.html
+          test -d assets
+          test -f manifest.webmanifest
+          test -f sw.js
+          test -f icon.svg
+          test -f .nojekyll
+          test -f schema.sql
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Publicar frontend v3"
+          git push
