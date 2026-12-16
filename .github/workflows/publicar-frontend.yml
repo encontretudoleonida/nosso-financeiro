@@ -1,0 +1,42 @@
+name: Publicar frontend v3
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extrair e publicar pacote
+        run: |
+          set -eux
+          test -f nosso-financeiro-v3-github-pages.zip
+          test -f schema.sql
+          test -f importacoes.sql
+          mkdir -p /tmp/frontend-src
+          unzip -o nosso-financeiro-v3-github-pages.zip -d /tmp/frontend-src
+          find /tmp/frontend-src -type f | sort
+          src=/tmp/frontend-src
+          if [ ! -f "$src/index.html" ]; then
+            nested=$(find /tmp/frontend-src -mindepth 2 -maxdepth 2 -name index.html | head -n 1)
+            test -n "$nested"
+            src=$(dirname "$nested")
+          fi
+          test -f "$src/index.html"
+          rm -rf assets
+          rm -f index.html manifest.webmanifest sw.js icon.svg 'icon*.png' 'icon*.svg' favicon.ico favicon.png favicon.svg 'apple-touch-icon*.png' nosso-financeiro-v3-github-pages.zip
+          rm -f icon*.png icon*.svg apple-touch-icon*.png
+          rm -rf .github/workflows
+          cp -a "$src"/. .
+          git checkout -- schema.sql importacoes.sql
+          test -f index.html
+          test -f schema.sql
+          test -f importacoes.sql
+          find . -maxdepth 3 -type f -not -path './.git/*' | sort
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Auditoria completa e importacoes"
+          git push
