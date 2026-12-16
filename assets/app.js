@@ -1,8 +1,8 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, faturaRestante, faturaPagaValor } from './core.js';
 
 // ---------- constantes / mapeamento ----------
-const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico'];
-const TABLES = { Contas:'contas', Categorias:'categorias', Lancamentos:'lancamentos', Cartoes:'cartoes', ComprasCartao:'compras_cartao', Faturas:'faturas', Orcamentos:'orcamentos', OrcamentoFontes:'orcamento_fontes', OrcamentoCategorias:'orcamento_categorias', Transferencias:'transferencias', Recorrentes:'recorrentes', Metas:'metas', RegrasCategoria:'regras_categoria', OrcamentoHistorico:'orcamento_historico', PatrimonioHistorico:'patrimonio_historico' };
+const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
+const TABLES = { Contas:'contas', Categorias:'categorias', Lancamentos:'lancamentos', Cartoes:'cartoes', ComprasCartao:'compras_cartao', Faturas:'faturas', Orcamentos:'orcamentos', OrcamentoFontes:'orcamento_fontes', OrcamentoCategorias:'orcamento_categorias', Transferencias:'transferencias', Recorrentes:'recorrentes', Metas:'metas', RegrasCategoria:'regras_categoria', OrcamentoHistorico:'orcamento_historico', PatrimonioHistorico:'patrimonio_historico', Importacoes:'importacoes' };
 // campo frontend (planilha) -> coluna snake_case
 // alinhado 1:1 com supabase/schema.sql e migracao/converter.mjs —
 // coluna fora do schema faz o PostgREST rejeitar a gravação inteira.
@@ -16,7 +16,7 @@ const TO_DB = { ID:'legacy_id', Nome:'nome', Tipo:'tipo', SaldoInicial:'saldo_in
   LancamentoOrigemID:'lancamento_origem_id', LancamentoDestinoID:'lancamento_destino_id', Origem:'origem',
   Emissor:'emissor', Titular:'titular', FinalCartao:'final_cartao', DataCadastro:'data_cadastro',
   DataCompra:'data_compra', Estabelecimento:'estabelecimento', ChaveImportacao:'chave_importacao',
-  ImportacaoID:'importacao_id', AjusteManual:'ajuste_manual',
+  ImportacaoID:'importacao_id', AjusteManual:'ajuste_manual', Arquivo:'arquivo', Quantidade:'quantidade', DataImportacao:'data_importacao', Padrao:'valor',
   Frequencia:'frequencia', DataInicio:'data_inicio', DataFim:'data_fim',
   ParcelasRestantes:'parcelas_restantes', Prioridade:'prioridade', Pausada:'pausada',
   Campo:'campo', Operador:'operador',
@@ -27,7 +27,7 @@ const LS = { config:'nf3_config', session:'nf3_session', demo:'nf3_demo', cache:
 
 const $app = document.getElementById('app');
 const lsGet=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
-const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){ if(!lsQuotaAvisado){lsQuotaAvisado=true; setTimeout(()=>toast('Armazenamento do aparelho cheio: cache local não foi salvo.',true),0);} }};
 const lsDel=k=>{try{localStorage.removeItem(k)}catch(e){}};
 let mode = lsGet(LS.mode) || ''; // 'demo' | 'supabase'
 let state = emptyState();
@@ -39,7 +39,8 @@ let filterTipo = ''; let search = '';
 let cacheAt = null; let userEmail = '';
 let importPreview = null; let planilhaDados = null; let planilhaBusy = false;
 let import2Out = ''; let import2Preview = null; let recOut = '';
-let syncStatus = null; // última sincronização banco -> planilha (tabela sync_status)
+let importTexto = ''; let importArquivoNome = ''; let importacoesIndisponivel = false;
+let syncStatus = null; let carregandoDados = false; let importContaPadrao = ''; let refreshPromise = null; let lsQuotaAvisado = false; // última sincronização banco -> planilha (tabela sync_status)
 
 function emptyState(){ return Object.fromEntries(COLLECTIONS.map(c => [c, []])); }
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -47,7 +48,7 @@ function uid(){ return 'tmp-' + Date.now().toString(36) + Math.random().toString
 function ymOf(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0'); }
 function todayISO(){ const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function fmtDate(iso){ if(!iso) return '—'; const m = String(iso).slice(0,10).match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? `${m[3]}/${m[2]}/${m[1]}` : esc(iso); }
-function fmtMonth(ym){ const [y,m] = String(ym).split('-'); const nomes=['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez']; return (nomes[+m-1]||m) + '/' + y; }
+function fmtMonth(ym){ const m = String(ym||'').match(/^(\d{4})-(0[1-9]|1[0-2])$/); if(!m) return esc(ym||'—'); const nomes=['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez']; return nomes[+m[2]-1] + '/' + m[1]; }
 const BRL = new Intl.NumberFormat('pt-BR', { style:'currency', currency:'BRL' });
 function fmt(v){ return BRL.format(money(amount(v))); }
 function safe(fn, fb){ try { const r = fn(); return r ?? fb; } catch(e){ console.warn(e); return fb; } }
@@ -55,10 +56,43 @@ function toast(msg, err=false){ const t=document.createElement('div'); t.classNa
 function shiftMonth(ym, n){ const [y,m]=ym.split('-').map(Number); return ymOf(new Date(y, m-1+n, 1)); }
 
 // ---------- config / sessão ----------
+function chaveEhServiceRole(chave){
+  const k = String(chave || '').trim();
+  if (/service_role|sb_secret_/.test(k)) return true;
+  const partes = k.split('.');
+  if (partes.length === 3) {
+    try {
+      const payload = JSON.parse(atob(partes[1].replace(/-/g,'+').replace(/_/g,'/')));
+      return payload.role === 'service_role';
+    } catch {}
+  }
+  return false;
+}
 function getConfig(){
-  try { const c = JSON.parse(lsGet(LS.config) || 'null'); if (c?.url && c?.anonKey) return c; } catch {}
-  if (window.NF3_CONFIG?.url && !String(window.NF3_CONFIG.url).includes('SEU-PROJETO')) return window.NF3_CONFIG;
-  return null;
+  const publicada = window.NF3_CONFIG?.url && !String(window.NF3_CONFIG.url).includes('SEU-PROJETO')
+    ? window.NF3_CONFIG : null;
+  try {
+    const c = JSON.parse(lsGet(LS.config) || 'null');
+    // config local antiga (sem marca manual) não prende o aparelho:
+    // a publicada no GitHub Pages vence. Config manual explícita vence.
+    if (c?.url && c?.anonKey && (c.manual || !publicada)) return c;
+    if (c?.householdId && publicada) return { ...publicada, householdId:c.householdId };
+  } catch {}
+  return publicada;
+}
+async function fetchComTimeout(url, opts = {}, ms = 20000){
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try { return await fetch(url, ctrl ? { ...opts, signal:ctrl.signal } : opts); }
+  catch(e) {
+    if (e && e.name === 'AbortError') throw new Error('O banco demorou demais para responder. Confira a internet e tente de novo.');
+    throw e;
+  } finally { if (timer) clearTimeout(timer); }
+}
+async function lerArquivoTexto(file){
+  const buf = await file.arrayBuffer();
+  try { return new TextDecoder('utf-8', { fatal:true }).decode(buf); }
+  catch { return new TextDecoder('windows-1252').decode(buf); }
 }
 function getSession(){ try { return JSON.parse(lsGet(LS.session) || 'null'); } catch { return null; } }
 
@@ -78,8 +112,8 @@ function demoData(){
       {ID:'demo-l5',Data:d(15),Tipo:'Saída',Descricao:'Cinema fictício',Categoria:'Lazer',Conta:'Conta Exemplo',FormaPagamento:'Pix',Valor:90,Status:'Pendente',Vencimento:d(18),Responsavel:'Família'}],
     Cartoes:[{ID:'demo-card1',Nome:'Cartão Exemplo',Emissor:'Banco Fictício',LimiteTotal:4000,DisponivelInicial:4000,DiaFechamento:3,DiaVencimento:10,Responsavel:'Família',Ativo:true}],
     ComprasCartao:[
-      {ID:'demo-cc1',Data:d(8),Descricao:'Compra à vista fictícia',Categoria:'Mercado',CartaoID:'demo-card1',Valor:180,ValorTotal:180,ValorParcela:180,ParcelaAtual:1,TotalParcelas:1,Status:'Aberta',CompetenciaFatura:next,Responsavel:'Família'},
-      {ID:'demo-cc2',Data:d(9),Descricao:'Eletro fictício parcelado',Categoria:'Moradia',CartaoID:'demo-card1',Valor:150,ValorTotal:900,ValorParcela:150,ParcelaAtual:2,TotalParcelas:6,Status:'Aberta',CompetenciaFatura:next,Responsavel:'Família'}],
+      {ID:'demo-cc1',Data:d(8),DataCompra:d(8),Descricao:'Compra à vista fictícia',Categoria:'Mercado',CartaoID:'demo-card1',Valor:180,ValorTotal:180,ValorParcela:180,ParcelaAtual:1,TotalParcelas:1,Status:'Aberta',CompetenciaFatura:next,Responsavel:'Família'},
+      {ID:'demo-cc2',Data:d(9),DataCompra:d(9),Descricao:'Eletro fictício parcelado',Categoria:'Moradia',CartaoID:'demo-card1',Valor:150,ValorTotal:900,ValorParcela:150,ParcelaAtual:2,TotalParcelas:6,Status:'Aberta',CompetenciaFatura:next,Responsavel:'Família'}],
     Faturas:[{ID:'demo-f1',CartaoID:'demo-card1',Competencia:next,ValorTotal:330,Vencimento:`${next}-10`,Status:'Aberta'}],
     Orcamentos:[{ID:'demo-o1',Categoria:'Mercado',Nome:'Mercado',Mes:ym,Limite:900},{ID:'demo-o2',Categoria:'Lazer',Nome:'Lazer',Mes:ym,Limite:300}],
     OrcamentoFontes:[{ID:'demo-of1',OrcamentoID:'demo-o1',TipoFonte:'Conta',FonteID:'demo-c1',NomeFonte:'Conta Exemplo',Limite:600,Ativo:true},
@@ -87,9 +121,9 @@ function demoData(){
                      {ID:'demo-of3',OrcamentoID:'demo-o2',TipoFonte:'Conta',FonteID:'demo-c1',NomeFonte:'Conta Exemplo',Limite:200,Ativo:true},
                      {ID:'demo-of4',OrcamentoID:'demo-o2',TipoFonte:'Cartao',FonteID:'demo-card1',NomeFonte:'Cartão Exemplo',Limite:100,Ativo:true}],
     OrcamentoCategorias:[{ID:'demo-oc1',OrcamentoID:'demo-o1',Categoria:'Mercado'},{ID:'demo-oc2',OrcamentoID:'demo-o2',Categoria:'Lazer'}],
-    Transferencias:[], Recorrentes:[{ID:'demo-r1',Descricao:'Internet fictícia',Tipo:'Saída',Categoria:'Moradia',Conta:'Conta Exemplo',FormaPagamento:'Débito',Valor:119.90,DiaVencimento:15,Frequencia:'Mensal',Ativo:true,Responsavel:'Família'}],
+    Transferencias:[], Importacoes:[], Recorrentes:[{ID:'demo-r1',Descricao:'Internet fictícia',Tipo:'Saída',Categoria:'Moradia',Conta:'Conta Exemplo',FormaPagamento:'Débito',Valor:119.90,DiaVencimento:15,Frequencia:'Mensal',Ativo:true,Responsavel:'Família'}],
     Metas:[{ID:'demo-m1',Nome:'Viagem fictícia',ValorAlvo:6000,ValorAtual:1800,DataAlvo:shiftMonth(ym,8)+'-01',Conta:'Poupança Exemplo'}],
-    RegrasCategoria:[{ID:'demo-rg1',Padrao:'mercado',Categoria:'Mercado',Ativo:true},{ID:'demo-rg2',Padrao:'cinema',Categoria:'Lazer',Ativo:true}], OrcamentoHistorico:[], PatrimonioHistorico:[]
+    RegrasCategoria:[{ID:'demo-rg1',Padrao:'mercado',Valor:'mercado',Categoria:'Mercado',Ativo:true},{ID:'demo-rg2',Padrao:'cinema',Valor:'cinema',Categoria:'Lazer',Ativo:true}], OrcamentoHistorico:[], PatrimonioHistorico:[]
   };
 }
 function loadDemo(){
@@ -99,16 +133,28 @@ function loadDemo(){
 function saveDemo(){ lsSet(LS.demo, JSON.stringify(state)); }
 
 // ---------- Supabase REST ----------
-async function sbFetch(path, opts={}){
+async function sbFetch(path, opts={}, tentouRefresh=false){
   const cfg = getConfig(); const ses = getSession();
-  const res = await fetch(cfg.url.replace(/\/$/,'') + path, { ...opts, headers:{ apikey:cfg.anonKey, Authorization:'Bearer '+(ses?.access_token||cfg.anonKey), 'Content-Type':'application/json', ...(opts.headers||{}) } });
-  if (!res.ok){ let msg = res.status + ''; try { const j = await res.json(); msg = j.message || j.msg || j.hint || msg; } catch {} throw new Error(msg); }
+  if (!cfg) throw new Error('Supabase não configurado neste aparelho.');
+  let res;
+  try {
+    res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + path, { ...opts, headers:{ apikey:cfg.anonKey, Authorization:'Bearer '+(ses?.access_token||cfg.anonKey), 'Content-Type':'application/json', ...(opts.headers||{}) } });
+  } catch (e) { throw new Error('Sem conexão com o banco. Confira a internet e tente de novo.'); }
+  if (res.status === 401 && ses?.refresh_token && !tentouRefresh){
+    lsSet(LS.session, JSON.stringify({ ...ses, expires_at: 0 }));
+    await sbRefreshIfNeeded();
+    return sbFetch(path, opts, true);
+  }
+  if (!res.ok){ let msg = res.status + ''; try { const j = await res.json(); msg = j.message || j.msg || j.hint || msg; } catch {}
+    if (/importacao_id|importacoes/.test(msg) && /column|relation|schema cache/.test(msg))
+      msg += ' — falta rodar supabase/importacoes.sql no SQL Editor do Supabase.';
+    throw new Error(msg); }
   if (res.status === 204) return null;
   const txt = await res.text(); return txt ? JSON.parse(txt) : null;
 }
 async function sbLogin(email, password){
   const cfg = getConfig();
-  const res = await fetch(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=password', {
+  const res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=password', {
     method:'POST', headers:{ apikey:cfg.anonKey, 'Content-Type':'application/json' },
     body: JSON.stringify({ email, password }) });
   const j = await res.json().catch(()=>({}));
@@ -117,56 +163,78 @@ async function sbLogin(email, password){
   userEmail = j.user?.email || email;
 }
 async function sbRefreshIfNeeded(){
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
   const ses = getSession(); const cfg = getConfig();
   if (!ses?.refresh_token || !cfg || Date.now() < (ses.expires_at||0) - 60000) return;
-  const res = await fetch(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=refresh_token', {
+  const res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=refresh_token', {
     method:'POST', headers:{ apikey:cfg.anonKey, 'Content-Type':'application/json' }, body: JSON.stringify({ refresh_token: ses.refresh_token }) });
   const j = await res.json().catch(()=>({}));
   if (!res.ok) throw new Error('Sessão expirada. Faça login novamente.');
   lsSet(LS.session, JSON.stringify({ access_token:j.access_token, refresh_token:j.refresh_token, expires_at:Date.now()+(j.expires_in||3600)*1000, email:ses.email }));
+  })().finally(() => { refreshPromise = null; });
+  return refreshPromise;
 }
 function rowToItem(row){
-  const item = { _uuid: row.id, _household: row.household_id };
+  const item = { _uuid: row.id, _household: row.household_id, _updated: row.updated_at || null };
   for (const [k,v] of Object.entries(row)){
     if (['id','household_id','created_at','updated_at'].includes(k)) continue;
     const field = FROM_DB[k]; if (field) item[field] = NUM_FIELDS.has(field) && v != null ? amount(v) : v;
   }
   item.ID = row.legacy_id || row.id;
+  if (row.data_compra && !item.Data) item.Data = row.data_compra;
+  if (row.valor && !item.Padrao && row.categoria) item.Padrao = row.valor;
   return item;
 }
-function itemToRow(item){
+function itemToRow(item, col){
   const row = {};
   for (const [k,v] of Object.entries(item)){
-    if (k.startsWith('_') || v === undefined || v === '') continue;
-    const col = TO_DB[k]; if (!col) continue;
-    row[col] = NUM_FIELDS.has(k) ? amount(v) : v;
+    if (k.startsWith('_') || v === undefined) continue;
+    let campo = k;
+    if (col === 'ComprasCartao' && k === 'Data') campo = 'DataCompra';
+    if (col === 'RegrasCategoria' && k === 'Padrao') campo = 'Valor';
+    const coluna = TO_DB[campo]; if (!coluna) continue;
+    row[coluna] = v == null || v === '' ? null
+      : NUM_FIELDS.has(campo) ? amount(v) : v;
   }
+  if (col === 'ComprasCartao' && item.Data && !row.data_compra) row.data_compra = item.Data;
   const cfg = getConfig();
   const hh = item._household || cfg?.householdId;
   if (hh) row.household_id = hh;
-  return row;
+  return sanitizeRowForDb(TABLES[col] || '', row);
+}
+async function descobrirHousehold(){
+  const cfg = getConfig();
+  if (cfg?.householdId) return cfg.householdId;
+  const membros = await sbFetch('/rest/v1/household_members?select=household_id');
+  if (!membros?.length)
+    throw new Error('Seu login ainda não está ligado à família. Rode o bloco de setup no Supabase.');
+  if (membros.length !== 1)
+    throw new Error('Seu login pertence a mais de uma família. Informe o Household ID em Administração > Configurar Supabase.');
+  if (cfg) { cfg.householdId = membros[0].household_id; lsSet(LS.config, JSON.stringify(cfg)); }
+  return membros[0].household_id;
 }
 async function sbLoadAll(){
+  if (carregandoDados) return;
+  carregandoDados = true;
+  try {
   await sbRefreshIfNeeded();
   // household obrigatório nas escritas (RLS): descobre pelo login se não configurado
-  const cfg = getConfig();
-  if (cfg && !cfg.householdId){
-    const membros = await sbFetch('/rest/v1/household_members?select=household_id');
-    if (membros?.length === 1){
-      cfg.householdId = membros[0].household_id;
-      lsSet(LS.config, JSON.stringify(cfg));
-    } else if (!membros?.length){
-      throw new Error('Seu login ainda não está ligado à família. Rode o bloco de setup no Supabase.');
-    }
-  }
+  await descobrirHousehold();
   const next = emptyState();
+  importacoesIndisponivel = false;
   for (const col of COLLECTIONS){
     // PostgREST limita 1000 linhas por resposta: paginar sempre
     const rows = [];
-    for (let offset = 0; ; offset += 1000){
-      const lote = await sbFetch(`/rest/v1/${TABLES[col]}?select=*&order=created_at.asc&limit=1000&offset=${offset}`);
-      rows.push(...(lote || []));
-      if (!lote || lote.length < 1000) break;
+    try {
+      for (let offset = 0; ; offset += 1000){
+        const lote = await sbFetch(`/rest/v1/${TABLES[col]}?select=*&order=created_at.asc,id.asc&limit=1000&offset=${offset}`);
+        rows.push(...(lote || []));
+        if (!lote || lote.length < 1000) break;
+      }
+    } catch (e) {
+      if (col !== 'Importacoes') throw e;
+      importacoesIndisponivel = true; // SQL de lotes ainda não rodado
     }
     next[col] = rows.map(rowToItem);
   }
@@ -179,6 +247,7 @@ async function sbLoadAll(){
   } catch (e) {
     syncStatus = { status: 'erro', detalhe: 'Não consegui ler o status da sincronização: ' + e.message };
   }
+  } finally { carregandoDados = false; }
 }
 function syncCard(){
   if (mode === 'demo') return `<section class="card"><h2>Espelho na planilha Google</h2>
@@ -215,14 +284,20 @@ async function persist(col, item, op){
   await sbRefreshIfNeeded();
   const table = TABLES[col];
   if (op === 'insert'){
-    const rows = await sbFetch(`/rest/v1/${table}`, { method:'POST', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item)) });
-    if (rows?.[0]){ item._uuid = rows[0].id; item._household = rows[0].household_id; }
+    if (!item._household && !getConfig()?.householdId) item._household = await descobrirHousehold();
+    const rows = await sbFetch(`/rest/v1/${table}`, { method:'POST', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
+    if (!rows?.length) throw new Error('O banco não confirmou a gravação. Atualize e confira antes de repetir.');
+    item._uuid = rows[0].id; item._household = rows[0].household_id; item._updated = rows[0].updated_at || null;
   } else if (op === 'update'){
     if (!item._uuid) throw new Error('Registro sem id do servidor.');
-    await sbFetch(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}`, { method:'PATCH', headers:{ Prefer:'return=minimal' }, body: JSON.stringify(itemToRow(item)) });
+    const filtroVersao = item._updated ? `&updated_at=eq.${encodeURIComponent(item._updated)}` : '';
+    const rows = await sbFetch(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}${filtroVersao}`, { method:'PATCH', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
+    if (!rows?.length) throw new Error('Este registro mudou ou foi excluído em outro aparelho. Atualize a tela e tente de novo.');
+    item._updated = rows[0].updated_at || item._updated;
   } else if (op === 'delete'){
     if (!item._uuid) throw new Error('Registro sem id do servidor.');
-    await sbFetch(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}`, { method:'DELETE' });
+    const rows = await sbFetch(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}`, { method:'DELETE', headers:{ Prefer:'return=representation' } });
+    if (!rows?.length) throw new Error('Este registro já não existia no banco. Atualize a tela.');
   }
   cacheAt = new Date().toISOString();
   lsSet(LS.cache, JSON.stringify({ at: cacheAt, state }));
@@ -231,7 +306,8 @@ async function mutate(col, op, item, apply){
   const snapshot = JSON.stringify(state[col]);
   apply(); render();
   try { await persist(col, item, op); toast(op==='delete' ? 'Excluído.' : 'Salvo.'); }
-  catch(e){ state[col] = JSON.parse(snapshot); render(); toast('Erro ao salvar (alteração desfeita): ' + e.message, true); }
+  catch(e){ state[col] = JSON.parse(snapshot); render();
+    toast('Erro ao salvar (alteração desfeita): ' + e.message, true); throw e; }
 }
 
 async function mutateMany(alteracoes, msg){
@@ -240,12 +316,24 @@ async function mutateMany(alteracoes, msg){
   try {
     for (const a of alteracoes || []) await persist(a.colecao, a.item, a.op);
     toast(msg || 'Salvo.');
-  } catch(e){ state = JSON.parse(snapshot); render();
-    toast('Erro ao salvar (alteração desfeita): ' + e.message, true); throw e; }
+  } catch(e){
+    // gravação parcial no servidor é possível: recarrega a verdade do banco
+    if (mode === 'supabase'){ try { await sbLoadAll(); } catch {} }
+    else state = JSON.parse(snapshot);
+    render();
+    toast('Erro ao salvar — confira os dados recarregados: ' + e.message, true); throw e; }
 }
-function baixarArquivo(nome, texto){
+async function baixarArquivo(nome, texto){
+  const blob = new Blob([texto], { type:'text/csv;charset=utf-8' });
+  try {
+    const arquivo = new File([blob], nome, { type:'text/csv' });
+    if (navigator.canShare && navigator.canShare({ files:[arquivo] }) &&
+        /iPhone|iPad/.test(navigator.userAgent || '')) {
+      await navigator.share({ files:[arquivo], title:nome }); return;
+    }
+  } catch(e) { if (e && e.name === 'AbortError') return; }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([texto], { type:'text/csv;charset=utf-8' }));
+  a.href = URL.createObjectURL(blob);
   a.download = nome; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
 }
 
@@ -338,9 +426,11 @@ function renderGate(){
   </section>`;
   document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault(); const f = new FormData(e.target);
-    try { await sbLogin(f.get('email'), f.get('password')); mode='supabase'; lsSet(LS.mode, mode);
-      loadCache(); render(); await sbLoadAll(); render(); toast('Conectado.'); }
-    catch(err){ toast(err.message, true); }
+    const btn = e.target.querySelector('button'); if (btn) btn.disabled = true;
+    try { await sbLogin(f.get('email'), f.get('password'));
+      await sbLoadAll();
+      mode='supabase'; lsSet(LS.mode, mode); render(); toast('Conectado.'); }
+    catch(err){ lsDel(LS.session); lsDel(LS.mode); mode=''; render(); toast(err.message, true); }
   });
 }
 
@@ -476,7 +566,7 @@ function vOrcamentos(){
     <button class="btn" data-act="new-orc">+ Novo orçamento</button>
     <button class="btn ghost" data-act="sugerir-orc">Sugerir pela média</button>
     <button class="btn ghost" data-act="share-orc">Compartilhar resumo</button></div>
-  ${state.Orcamentos.map(o=>`<div class="row"><div><div class="t">${esc(o.Categoria||o.Nome||'Orçamento')}</div><div class="s">limite ${fmt(o.Limite)}</div></div>
+  ${orcamentosMes().map(o=>`<div class="row"><div><div class="t">${esc(o.Categoria||o.Nome||'Orçamento')}</div><div class="s">limite ${fmt(o.Limite)}</div></div>
     <div><button class="btn small ghost" data-edit="Orcamentos:${esc(o.ID)}">Editar</button>
     <button class="btn small ghost" data-del="Orcamentos:${esc(o.ID)}">Excluir</button></div></div>`).join('')}
   </section>
@@ -520,8 +610,8 @@ function vCartao(){
       </div></div></div>`).join('') : '<p class="empty">Nenhuma fatura.</p>'}
     <h3 style="margin-top:16px">Compras</h3>
     ${compras.length ? compras.map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div>
-      <div class="s">${fmtDate(x.Data)} · ${esc(x.Categoria||'—')} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} (fora do orçamento)` : 'à vista (entra no orçamento)'} · ${esc(x.Status||'')}</div></div>
-      <div class="amt">${fmt(x.Valor)}<div><button class="btn small ghost" data-edit="ComprasCartao:${esc(x.ID)}">Editar</button>
+      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} (fora do orçamento)` : 'à vista (entra no orçamento)'} · ${esc(x.Status||'')}</div></div>
+      <div class="amt">${fmt(x.ValorParcela ?? x.Valor)}<div><button class="btn small ghost" data-edit="ComprasCartao:${esc(x.ID)}">Editar</button>
       <button class="btn small ghost" data-del="ComprasCartao:${esc(x.ID)}">Excluir</button></div></div></div>`).join('') : '<p class="empty">Nenhuma compra.</p>'}
     </section>`;}).join('') : '<section class="card"><p class="empty">Nenhum cartão cadastrado.</p></section>'}`;
 }
@@ -596,7 +686,7 @@ function vCategorias(){
 function vRegras(){
   return `<section class="card"><h2>Regras de categoria</h2>
   <p class="muted">Se a descrição contém o padrão, a categoria é aplicada (na importação, na sugestão e ao aplicar regras).</p>
-  ${(state.RegrasCategoria||[]).length ? state.RegrasCategoria.map(r=>`<div class="row"><div><div class="t">“${esc(r.Padrao)}” → ${esc(r.Categoria)}</div></div><div>
+  ${(state.RegrasCategoria||[]).length ? state.RegrasCategoria.map(r=>`<div class="row"><div><div class="t">“${esc(r.Padrao || r.Valor || '')}” → ${esc(r.Categoria)}</div></div><div>
     <button class="btn small ghost" data-edit="RegrasCategoria:${esc(r.ID)}">Editar</button>
     <button class="btn small ghost" data-del="RegrasCategoria:${esc(r.ID)}">Excluir</button></div></div>`).join('')
     : '<p class="empty">Nenhuma regra.</p>'}
@@ -625,15 +715,37 @@ function vRelatorios(){
       : '<p class="empty">Nenhum registro ainda.</p>'}
     <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="snapshot-patrimonio">Registrar patrimônio do mês</button></div></section>`;
 }
+function listaImportacoes(){
+  const lotes = [...(state.Importacoes || [])];
+  const conhecidos = new Set(lotes.map(x => String(x.ID)));
+  const avulsos = {};
+  (state.Lancamentos || []).forEach(l => {
+    if (l.ImportacaoID && !conhecidos.has(String(l.ImportacaoID)))
+      (avulsos[l.ImportacaoID] = avulsos[l.ImportacaoID] || []).push(l);
+  });
+  Object.entries(avulsos).forEach(([id, ls]) => lotes.push({ ID:id, Arquivo:'(lote sem registro)',
+    Quantidade:ls.length, ValorTotal:ls.reduce((a,l)=>a+amount(l.Valor),0), DataImportacao:ls[0].Data }));
+  if (!lotes.length) return '<p class="empty">Nenhuma importação registrada ainda.</p>';
+  return lotes.slice().sort((a,b)=>String(b.DataImportacao||'').localeCompare(String(a.DataImportacao||'')))
+    .map(imp => {
+      const ls = (state.Lancamentos || []).filter(l => String(l.ImportacaoID||'') === String(imp.ID));
+      const qtd = ls.length || amount(imp.Quantidade);
+      const total = ls.length ? ls.reduce((a,l)=>a+amount(l.Valor),0) : amount(imp.ValorTotal);
+      return `<div class="row"><div><div class="t">${esc(imp.Arquivo || 'Importação')}</div>
+      <div class="s">${imp.DataImportacao ? new Date(imp.DataImportacao).toLocaleString('pt-BR') : '—'} · ${qtd} lançamento(s) · ${fmt(total)}${imp.Origem ? ' · ' + esc(imp.Origem) : ''}</div></div>
+      <button class="btn small danger" data-del-importacao="${esc(imp.ID)}">Excluir importação</button></div>`;
+    }).join('');
+}
 function vImportacoes(){
   return `<section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
     <p class="muted">CSV do PicPay (Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento),
     CSV genérico (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
     Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
     PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
-    <label>Conta padrão<select id="import-conta">${contas().map(c=>`<option>${esc(c)}</option>`).join('')}</select></label>
+    <label>Conta padrão<select id="import-conta">${contas().map(c=>`<option ${c===importContaPadrao?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
     <label>Arquivo CSV<input type="file" id="import-csv" accept=".csv,text/csv,text/plain"></label>
-    <label>Ou cole as linhas<textarea id="import-texto" rows="4" placeholder="15/12/2026 Mercado -250,50"></textarea></label>
+    <label>Ou cole as linhas<textarea id="import-texto" rows="4" placeholder="15/12/2026 Mercado -250,50">${esc(importTexto)}</textarea></label>
+    ${importArquivoNome ? `<p class="muted">Arquivo: ${esc(importArquivoNome)}</p>` : ''}
     <div class="toolbar"><button class="btn" data-act="preview-import">Ver prévia</button></div>
     <div id="import2-out">${import2Out || ''}</div></section><section class="card"><h2>Importar dados da planilha (JSON)</h2>
     <p class="muted">Selecione o arquivo <strong>planilha-export.json</strong>: o app mostra a prévia com
@@ -643,7 +755,10 @@ function vImportacoes(){
     ${mode==='supabase'
       ? `<label>Arquivo JSON da planilha<input type="file" id="import-file" accept="application/json,.json"></label>`
       : '<p class="warn">⚠ Entre com seu login do Supabase para importar. No modo demo nada é gravado.</p>'}
-    <div id="import-out">${importPreview || ''}</div></section>`;
+    <div id="import-out">${importPreview || ''}</div></section>
+  <section class="card"><h2>Importações realizadas</h2>
+  ${importacoesIndisponivel ? '<p class="warn">⚠ Falta rodar o SQL de lotes (supabase/importacoes.sql) no Supabase para registrar/excluir importações.</p>' : ''}
+  ${listaImportacoes()}</section>`;
 }
 function vAdmin(){
   const cfg = getConfig();
@@ -850,7 +965,10 @@ function impConverter(exportJson){
         return o;
       });
     tabelas[tabela] = objetos.map((row, idx) => {
-      const linha = { legacy_id: row.ID ? String(row.ID) : `${tabela}-${idx + 1}` };
+      const hashLinha = (() => { let h = 0; const txt = JSON.stringify(row);
+        for (let i = 0; i < txt.length; i++) h = ((h << 5) - h + txt.charCodeAt(i)) | 0;
+        return Math.abs(h).toString(36); })();
+      const linha = { legacy_id: row.ID ? String(row.ID) : `${tabela}-sem-id-${hashLinha}` };
       for (const [campo, coluna] of Object.entries(IMP_CAMPOS)){
         if (!(campo in row)) continue;
         const v = row[campo];
@@ -892,13 +1010,13 @@ function impConverter(exportJson){
           const d = impDataISO(linha[col]); linha[col] = d ? d.slice(0, 7) : linha[col];
         }
       }
-      return linha;
+      return sanitizeRowForDb(tabela, linha);
     });
   }
   return { tabelas, avisos, ignoradas };
 }
 function previewImport(file){
-  file.text().then(txt => {
+  lerArquivoTexto(file).then(txt => {
     let data; try { data = JSON.parse(txt); } catch { toast('JSON inválido.', true); return; }
     if (!data || typeof data !== 'object' || Array.isArray(data)){
       toast('Arquivo inesperado: esperado o JSON exportado da planilha (abas com cabeçalho).', true); return;
@@ -932,7 +1050,7 @@ async function confirmarImportacaoPlanilha(){
   }
   const cfg = getConfig();
   if (!cfg) { toast('Supabase não configurado neste aparelho.', true); return; }
-  if (/service_role/i.test(cfg.anonKey || '')){
+  if (chaveEhServiceRole(cfg.anonKey)){
     toast('Configuração recusada: nunca use a service_role no app.', true); return;
   }
   if (!planilhaDados) { toast('Selecione o arquivo JSON primeiro.', true); return; }
@@ -953,18 +1071,29 @@ async function confirmarImportacaoPlanilha(){
       if (!linhas.length) continue;
       importPreview = `<p>Importando… <strong>${esc(tabela)}</strong> (${linhas.length} registro(s))</p>`;
       render();
+      let gravadosTabela = 0;
       try {
-        for (let i = 0; i < linhas.length; i += 200){
-          const lote = linhas.slice(i, i + 200).map(l => ({ ...l, household_id: householdId }));
+        const unicas = [...new Map(linhas.map(l => [
+          tabela === 'configuracoes' && l.chave ? 'chave:' + l.chave
+          : tabela === 'compras_cartao' && l.chave_importacao ? 'chave:' + l.chave_importacao
+          : 'legacy:' + l.legacy_id, l])).values()];
+        for (let i = 0; i < unicas.length; i += 200){
+          const lote = unicas.slice(i, i + 200).map(l => {
+            const limpa = { household_id: householdId };
+            // célula vazia (null) não apaga valor mais novo já editado no app
+            for (const [k,v] of Object.entries(l)) if (v !== null && v !== undefined) limpa[k] = v;
+            return limpa;
+          });
           await sbFetch(`/rest/v1/${tabela}?on_conflict=household_id,legacy_id`, {
             method: 'POST',
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
             body: JSON.stringify(lote)
           });
+          gravadosTabela += lote.length;
         }
-        relatorio.push({ tabela, ok: true, n: linhas.length });
+        relatorio.push({ tabela, ok: true, n: gravadosTabela });
       } catch (e) {
-        relatorio.push({ tabela, ok: false, n: linhas.length, erro: e.message });
+        relatorio.push({ tabela, ok: false, n: gravadosTabela, erro: e.message });
       }
     }
     const falhas = relatorio.filter(r => !r.ok);
@@ -1002,9 +1131,15 @@ function openModal(title, bodyHtml, onSubmit){
     <button type="submit" class="btn primary">Salvar</button></div></form></div>`;
   document.body.appendChild(bg);
   bg.addEventListener('click', e => { if (e.target === bg || e.target.closest('[data-close]')) closeModal(); });
+  let salvando = false;
+  bg.addEventListener('click', e => { if (salvando && e.target.closest('[data-close]')) e.stopPropagation(); }, true);
   bg.querySelector('form').addEventListener('submit', async e => {
-    e.preventDefault(); const data = Object.fromEntries(new FormData(e.target).entries());
-    try { await onSubmit(data); closeModal(); } catch(err){ toast(err.message, true); }
+    e.preventDefault(); if (salvando) return; salvando = true;
+    const botoes = bg.querySelectorAll('button'); botoes.forEach(b => b.disabled = true);
+    const data = Object.fromEntries(new FormData(e.target).entries());
+    try { await onSubmit(data); if (document.getElementById('modal-bg') === bg) closeModal(); }
+    catch(err){ toast(err.message, true); botoes.forEach(b => b.disabled = false); }
+    finally { salvando = false; }
   });
   bg.querySelector('input,select,textarea')?.focus();
 }
@@ -1019,6 +1154,9 @@ function moneyField(name, label, value=''){
   return `<label>${label} (R$)<input name="${name}" inputmode="decimal" placeholder="0,00" value="${esc(v)}"></label>`;
 }
 function selectField(name, label, options, value=''){
+  const valores = options.map(o => String(typeof o === 'string' ? o : o.value));
+  if (value !== '' && value != null && !valores.includes(String(value)))
+    options = [...options, { value:String(value), label:String(value) + ' (atual)' }];
   return `<label>${label}<select name="${name}">${options.map(o=>{
     const val = typeof o === 'string' ? o : o.value; const lab = typeof o === 'string' ? o : o.label;
     return `<option value="${esc(val)}" ${String(val)===String(value)?'selected':''}>${esc(lab)}</option>`;}).join('')}</select></label>`;
@@ -1041,7 +1179,10 @@ function lancForm(item){
     <div class="frow">${field('Responsavel','Responsável',l.Responsavel||'')}${field('Observacoes','Observações',l.Observacoes||'')}</div>
     <p class="muted">Crédito à vista entra no orçamento do mês da compra; parcelado não entra no orçamento.</p>`,
   async (data) => {
-    const novo = { ...l, ...data, Valor: money(amount(data.Valor)), ID: l.ID || uid() };
+    if (!(amount(data.Valor) > 0)) throw new Error('Valor deve ser maior que zero.');
+    const novo = { ...l, ...data, Valor: money(amount(data.Valor)), ID: l.ID || uid(),
+      ParcelaAtual: Math.max(1, parseInt(l.ParcelaAtual, 10) || 1),
+      TotalParcelas: Math.max(1, parseInt(l.TotalParcelas, 10) || 1) };
     if (!novo.Vencimento) delete novo.Vencimento;
     const check = safe(()=>validateLancamento(novo, state), null);
     const erros = Array.isArray(check) ? check : (check?.erros || check?.errors || []);
@@ -1083,9 +1224,80 @@ function genericForm(col, item){
   }).join(''), async (data) => {
     const novo = { ...it, ID: it.ID || uid() };
     for (const [name,,type] of spec) novo[name] = type === 'money' ? money(amount(data[name])) : (type === 'number' ? amount(data[name]) : data[name]);
-    if (col === 'ComprasCartao'){ novo.CartaoID = data.CartaoID; novo.CompetenciaFatura = novo.CompetenciaFatura || String(novo.Data||'').slice(0,7); if (!amount(novo.ValorParcela)) novo.ValorParcela = novo.Valor; }
-    if (item) await mutate(col,'update',novo,()=>{ state[col] = state[col].map(x=>String(x.ID)===String(novo.ID)?novo:x); });
-    else await mutate(col,'insert',novo,()=>{ state[col].push(novo); });
+    if (col === 'Orcamentos' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Mes||'')))
+      throw new Error('Mês inválido: use aaaa-mm (ex.: 2026-12).');
+    if (col === 'Faturas' && novo.Competencia && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Competencia)))
+      throw new Error('Competência inválida: use aaaa-mm.');
+    for (const campoDia of ['DiaFechamento','DiaVencimento'])
+      if (novo[campoDia] != null && novo[campoDia] !== '' &&
+          (amount(novo[campoDia]) < 1 || amount(novo[campoDia]) > 31))
+        throw new Error('Dia deve ser entre 1 e 31.');
+    if (col === 'ComprasCartao'){
+      novo.CartaoID = data.CartaoID; novo.DataCompra = novo.Data;
+      novo.TotalParcelas = Math.max(1, parseInt(novo.TotalParcelas,10) || 1);
+      novo.ParcelaAtual = Math.min(novo.TotalParcelas, Math.max(1, parseInt(novo.ParcelaAtual,10) || 1));
+      novo.CompetenciaFatura = novo.CompetenciaFatura || String(novo.Data||'').slice(0,7);
+      if (!amount(novo.ValorParcela)) novo.ValorParcela = novo.Valor;
+      if (!amount(novo.ValorTotal)) novo.ValorTotal = novo.Valor;
+      novo.Valor = novo.ValorParcela;
+    }
+    if (col === 'RegrasCategoria'){ novo.Valor = novo.Padrao; novo.Ativo = novo.Ativo ?? true; }
+    for (const [name,label,type] of spec) {
+      if (type !== 'money') continue;
+      if (String(data[name] ?? '').trim() === '' &&
+          ['Valor','ValorAlvo','LimiteTotal','ValorTotal'].includes(name))
+        throw new Error(label + ' é obrigatório.');
+      if (amount(data[name]) < 0 && name !== 'SaldoInicial')
+        throw new Error(label + ' não pode ser negativo.');
+      if (['Valor','ValorAlvo'].includes(name) && !(amount(data[name]) > 0))
+        throw new Error(label + ' deve ser maior que zero.');
+    }
+    if (col === 'ComprasCartao' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.CompetenciaFatura||'')))
+      throw new Error('Competência da fatura inválida: use aaaa-mm.');
+    if (['Contas','Categorias','Cartoes'].includes(col) && novo.Nome &&
+        state[col].some(x => String(x.ID) !== String(novo.ID) &&
+          normalize(x.Nome) === normalize(novo.Nome)))
+      throw new Error('Já existe um registro com esse nome.');
+    // renomear propaga para referências por nome
+    const alteracoes = [];
+    if (item && (col === 'Contas' || col === 'Categorias') && item.Nome && novo.Nome &&
+        item.Nome !== novo.Nome) {
+      const campo = col === 'Contas' ? 'Conta' : 'Categoria';
+      for (const colecao of ['Lancamentos','Recorrentes','Metas']) {
+        (state[colecao] || []).forEach(x => {
+          if (x[campo] === item.Nome) { x[campo] = novo.Nome;
+            alteracoes.push({ colecao, op:'update', item:x }); }
+        });
+      }
+      if (col === 'Contas') {
+        state.Cartoes.forEach(x => { if (x.ContaPagamento === item.Nome) {
+          x.ContaPagamento = novo.Nome; alteracoes.push({ colecao:'Cartoes', op:'update', item:x }); } });
+        state.Faturas.forEach(x => { if (x.ContaPagamento === item.Nome) {
+          x.ContaPagamento = novo.Nome; alteracoes.push({ colecao:'Faturas', op:'update', item:x }); } });
+        state.OrcamentoFontes.forEach(x => { if (x.NomeFonte === item.Nome) {
+          x.NomeFonte = novo.Nome; alteracoes.push({ colecao:'OrcamentoFontes', op:'update', item:x }); } });
+        state.Transferencias.forEach(x => {
+          let mudou = false;
+          if (x.ContaOrigem === item.Nome) { x.ContaOrigem = novo.Nome; mudou = true; }
+          if (x.ContaDestino === item.Nome) { x.ContaDestino = novo.Nome; mudou = true; }
+          if (mudou) alteracoes.push({ colecao:'Transferencias', op:'update', item:x });
+        });
+        if (extratoConta === item.Nome) extratoConta = novo.Nome;
+      } else {
+        state.Orcamentos.forEach(x => { if (x.Categoria === item.Nome) {
+          x.Categoria = novo.Nome; alteracoes.push({ colecao:'Orcamentos', op:'update', item:x }); } });
+        state.OrcamentoCategorias.forEach(x => { if (x.Categoria === item.Nome) {
+          x.Categoria = novo.Nome; alteracoes.push({ colecao:'OrcamentoCategorias', op:'update', item:x }); } });
+        state.RegrasCategoria.forEach(x => { if (x.Categoria === item.Nome) {
+          x.Categoria = novo.Nome; alteracoes.push({ colecao:'RegrasCategoria', op:'update', item:x }); } });
+        state.ComprasCartao.forEach(x => { if (x.Categoria === item.Nome) {
+          x.Categoria = novo.Nome; alteracoes.push({ colecao:'ComprasCartao', op:'update', item:x }); } });
+      }
+    }
+    if (item) {
+      state[col] = state[col].map(x=>String(x.ID)===String(novo.ID)?novo:x);
+      await mutateMany([{ colecao:col, op:'update', item:novo }, ...alteracoes], 'Salvo.');
+    } else await mutate(col,'insert',novo,()=>{ state[col].push(novo); });
   });
 }
 
@@ -1154,6 +1366,7 @@ function budgetForm(item){
     ${moneyField('limiteDebito','Limite débito',fDeb?.Limite ?? '')}</div>
     <div class="frow">${selectField('cartaoCredito','Cartão (crédito)',state.Cartoes.map(c=>({value:c.ID,label:c.Nome})),fCre?.FonteID || state.Cartoes[0]?.ID)}
     ${moneyField('limiteCredito','Limite crédito',fCre?.Limite ?? '')}</div>
+    ${fontes.length > 2 ? `<p class="muted">Este orçamento tem ${fontes.length} fontes. As fontes extras são preservadas ao salvar.</p>` : ''}
     <p class="muted">O ideal é débito + crédito somarem o limite total. Crédito só conta compra à vista no orçamento.</p>`,
   async (data) => {
     const form = document.getElementById('modal-form');
@@ -1172,9 +1385,12 @@ function budgetForm(item){
       state.OrcamentoCategorias.push(link);
       alteracoes.push({ colecao:'OrcamentoCategorias', op:'insert', item:link });
     });
-    state.OrcamentoFontes.filter(x => String(x.OrcamentoID) === String(novo.ID))
-      .forEach(x => alteracoes.push({ colecao:'OrcamentoFontes', op:'delete', item:x }));
-    state.OrcamentoFontes = state.OrcamentoFontes.filter(x => String(x.OrcamentoID) !== String(novo.ID));
+    // só substitui a 1ª fonte de débito e a 1ª de crédito (as editáveis);
+    // fontes extras existentes são preservadas, não colapsadas.
+    const substituidas = [fDeb, fCre].filter(Boolean);
+    substituidas.forEach(x => alteracoes.push({ colecao:'OrcamentoFontes', op:'delete', item:x }));
+    state.OrcamentoFontes = state.OrcamentoFontes.filter(x =>
+      !substituidas.some(y => String(y.ID) === String(x.ID)));
     const conta = state.Contas.find(c => String(c.ID) === String(data.contaDebito));
     const cartao = state.Cartoes.find(c => String(c.ID) === String(data.cartaoCredito));
     if (conta && amount(data.limiteDebito) > 0){
@@ -1222,9 +1438,10 @@ function extratoForm(){
 }
 function payFaturaForm(faturaId, parcial){
   const f = state.Faturas.find(x => String(x.ID) === String(faturaId)); if (!f) return;
+  const restante = faturaRestante(state, f);
   openModal((parcial ? 'Pagar parcial' : 'Pagar fatura') + ' ' + fmtMonth(f.Competencia), `
-    <p class="muted">Valor da fatura: <strong>${fmt(f.ValorTotal)}</strong> · vence ${fmtDate(f.Vencimento)}</p>
-    <div class="frow">${moneyField('valor','Valor do pagamento',parcial ? '' : f.ValorTotal)}
+    <p class="muted">Valor da fatura: <strong>${fmt(f.ValorTotal)}</strong> · já pago ${fmt(faturaPagaValor(state, f))} · restante <strong>${fmt(restante)}</strong> · vence ${fmtDate(f.Vencimento)}</p>
+    <div class="frow">${moneyField('valor','Valor do pagamento',parcial ? '' : restante)}
     ${field('data','Data',todayISO(),'date','required')}</div>
     ${selectField('conta','Conta de pagamento',contas(),f.ContaPagamento || contas()[0])}`,
   async (data) => {
@@ -1239,9 +1456,9 @@ function faturaDetalhe(faturaId){
   const compras = state.ComprasCartao.filter(x => String(x.CartaoID) === String(f.CartaoID) &&
     String(x.CompetenciaFatura).slice(0,7) === String(f.Competencia).slice(0,7));
   openModal('Fatura ' + fmtMonth(f.Competencia), `
-    <p class="muted">Total <strong>${fmt(f.ValorTotal)}</strong> · vence ${fmtDate(f.Vencimento)} · ${esc(f.Status||'')}</p>
+    <p class="muted">Total <strong>${fmt(f.ValorTotal)}</strong> · já pago ${fmt(faturaPagaValor(state, f))} · restante <strong>${fmt(faturaRestante(state, f))}</strong> · vence ${fmtDate(f.Vencimento)} · ${esc(f.Status||'')}</p>
     ${compras.length ? compras.map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div>
-      <div class="s">${fmtDate(x.Data)} · ${esc(x.Categoria||'—')}${amount(x.TotalParcelas)>1?' · parcela '+esc(x.ParcelaAtual)+'/'+esc(x.TotalParcelas):' · à vista'}</div></div>
+      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')}${amount(x.TotalParcelas)>1?' · parcela '+esc(x.ParcelaAtual)+'/'+esc(x.TotalParcelas):' · à vista'}</div></div>
       <div class="amt">${fmt(x.ValorParcela ?? x.Valor)}</div></div>`).join('')
       : '<p class="empty">Nenhuma compra nesta fatura.</p>'}`, async () => {});
 }
@@ -1295,18 +1512,70 @@ function configForm(){
     <label>Anon key<textarea name="anonKey" rows="3" required>${esc(cfg.anonKey||'')}</textarea></label>
     ${field('householdId','Household ID (opcional)',cfg.householdId||'')}`,
   async (data) => {
-    lsSet(LS.config, JSON.stringify({ url:data.url.trim(), anonKey:data.anonKey.trim(), householdId:data.householdId.trim() }));
+    if (chaveEhServiceRole(data.anonKey))
+      throw new Error('Nunca use a service_role/secret no app. Use a anon/publishable key.');
+    const anterior = getConfig();
+    const nova = { url:data.url.trim().replace(/\/$/,''), anonKey:data.anonKey.trim(),
+      householdId:data.householdId.trim(), manual:true };
+    lsSet(LS.config, JSON.stringify(nova));
+    if (anterior && anterior.url !== nova.url) {
+      lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache);
+      mode=''; state=emptyState(); userEmail='';
+      toast('Projeto trocado: faça login de novo.'); render(); return;
+    }
     toast('Configuração salva neste aparelho.'); if (!mode) render();
   });
 }
 async function confirmDelete(col, id){
-  const item = state[col].find(x=>String(x.ID)===String(id)); if (!item) return;
+  const item = state[col].find(x=>String(x.ID)===String(id));
+  if (!item){ toast('Registro não encontrado. Atualize a tela.', true); return; }
+  const vinculos = [];
+  if (col === 'Contas') {
+    const n = state.Lancamentos.filter(x=>x.Conta===item.Nome).length;
+    if (n) vinculos.push(n + ' lançamento(s)');
+    if (state.Recorrentes.some(x=>x.Conta===item.Nome)) vinculos.push('recorrentes');
+    if (state.OrcamentoFontes.some(x=>x.NomeFonte===item.Nome)) vinculos.push('fontes de orçamento');
+  }
+  if (col === 'Cartoes') {
+    if (state.ComprasCartao.some(x=>String(x.CartaoID)===String(id))) vinculos.push('compras');
+    if (state.Faturas.some(x=>String(x.CartaoID)===String(id))) vinculos.push('faturas');
+    if (state.OrcamentoFontes.some(x=>String(x.FonteID)===String(id))) vinculos.push('fontes de orçamento');
+  }
+  if (col === 'Categorias' && state.Lancamentos.some(x=>x.Categoria===item.Nome))
+    vinculos.push('lançamentos');
+  if (col === 'Faturas' && state.Lancamentos.some(x=>String(x.FaturaID||'')===String(id)))
+    vinculos.push('pagamento(s) — estorne antes');
+  if (vinculos.length) {
+    toast('Não excluí: ainda há ' + vinculos.join(', ') + ' ligado(s) a este registro.', true);
+    return;
+  }
+  if (col === 'Lancamentos' && (item.TransferenciaID || item.FaturaID)) {
+    toast('Este lançamento faz parte de uma transferência/pagamento de fatura. Use Estornar/desfazer na tela própria.', true);
+    return;
+  }
   if (!confirm(`Excluir "${item.Descricao || item.Nome || item.Categoria || id}"?`)) return;
-  await mutate(col,'delete',item,()=>{ state[col] = state[col].filter(x=>String(x.ID)!==String(id)); });
+  try {
+    if (col === 'Orcamentos'){
+      const filhos = [
+        ...state.OrcamentoFontes.filter(x=>String(x.OrcamentoID)===String(id))
+          .map(x=>({ colecao:'OrcamentoFontes', op:'delete', item:x })),
+        ...state.OrcamentoCategorias.filter(x=>String(x.OrcamentoID)===String(id))
+          .map(x=>({ colecao:'OrcamentoCategorias', op:'delete', item:x }))];
+      state.OrcamentoFontes = state.OrcamentoFontes.filter(x=>String(x.OrcamentoID)!==String(id));
+      state.OrcamentoCategorias = state.OrcamentoCategorias.filter(x=>String(x.OrcamentoID)!==String(id));
+      state.Orcamentos = state.Orcamentos.filter(x=>String(x.ID)!==String(id));
+      await mutateMany([...filhos, { colecao:'Orcamentos', op:'delete', item }], 'Orçamento excluído.');
+      return;
+    }
+    await mutate(col,'delete',item,()=>{ state[col] = state[col].filter(x=>String(x.ID)!==String(id)); });
+  } catch(e) { /* toast já mostrado */ }
 }
 
 // ---------- eventos / início ----------
 document.addEventListener('click', async (e) => {
+  if (carregandoDados && !e.target.closest('[data-nav]')) {
+    toast('Carregando dados do banco… aguarde um instante.', true); return;
+  }
   const nav = e.target.closest('[data-nav]'); if (nav){ view = nav.dataset.nav; sidebarOpen = false; render(); window.scrollTo(0,0); return; }
   const ec = e.target.closest('[data-extrato-conta]'); if (ec){ extratoConta = ec.dataset.extratoConta; extratoDiaChave = ''; render(); return; }
   const ed = e.target.closest('[data-extrato-dia]');
@@ -1316,15 +1585,21 @@ document.addEventListener('click', async (e) => {
   if (edt){ extratoDiaTodos = edt.dataset.extratoDiaTodos; render(); return; }
   const edit = e.target.closest('[data-edit]'); if (edit){ const [col,id] = edit.dataset.edit.split(/:(.+)/);
     const item = state[col].find(x=>String(x.ID)===id);
+    if (!item){ toast('Registro não encontrado. Atualize a tela.', true); return; }
     if (col === 'Orcamentos') budgetForm(item); else genericForm(col, item); return; }
-  const el = e.target.closest('[data-edit-lanc]'); if (el){ lancForm(state.Lancamentos.find(x=>String(x.ID)===el.dataset.editLanc)); return; }
+  const el = e.target.closest('[data-edit-lanc]'); if (el){
+    const item = state.Lancamentos.find(x=>String(x.ID)===el.dataset.editLanc);
+    if (!item){ toast('Lançamento não encontrado. Atualize a tela.', true); return; }
+    lancForm(item); return; }
   const del = e.target.closest('[data-del]'); if (del){ const [col,id] = del.dataset.del.split(/:(.+)/); confirmDelete(col,id); return; }
   const settle = e.target.closest('[data-settle]');
   if (settle){ const r = settleLancamento(state, settle.dataset.settle, todayISO());
-    if (r.ok) await mutateMany(r.alteracoes, 'Baixa feita.'); return; }
+    if (r.ok) await mutateMany(r.alteracoes, 'Baixa feita.');
+    else toast((r.erros||[]).join(' ') || 'Não consegui baixar.', true); return; }
   const unsettle = e.target.closest('[data-unsettle]');
   if (unsettle){ const r = unsettleLancamento(state, unsettle.dataset.unsettle);
-    if (r.ok) await mutateMany(r.alteracoes, 'Baixa desfeita.'); return; }
+    if (r.ok) await mutateMany(r.alteracoes, 'Baixa desfeita.');
+    else toast((r.erros||[]).join(' ') || 'Não consegui desfazer.', true); return; }
   const payF = e.target.closest('[data-pay-fatura]');
   if (payF){ payFaturaForm(payF.dataset.payFatura, false); return; }
   const payP = e.target.closest('[data-pay-parcial]');
@@ -1332,7 +1607,8 @@ document.addEventListener('click', async (e) => {
   const est = e.target.closest('[data-estornar-fatura]');
   if (est){ if (confirm('Estornar o pagamento desta fatura?')){
       const r = reverseInvoicePayment(state, est.dataset.estornarFatura);
-      if (r.ok) await mutateMany(r.alteracoes, 'Fatura estornada.'); } return; }
+      if (r.ok) await mutateMany(r.alteracoes, 'Fatura estornada.');
+      else toast((r.erros||[]).join(' ') || 'Não consegui estornar.', true); } return; }
   const det = e.target.closest('[data-fatura-detalhe]');
   if (det){ faturaDetalhe(det.dataset.faturaDetalhe); return; }
   const ap = e.target.closest('[data-aporte]');
@@ -1343,6 +1619,20 @@ document.addEventListener('click', async (e) => {
     state.Orcamentos.push(novo); closeModal();
     await mutateMany([{ colecao:'Orcamentos', op:'insert', item:novo }],
       'Orçamento de ' + categoria + ' criado. Edite para separar débito/crédito.'); return; }
+  const delImp = e.target.closest('[data-del-importacao]');
+  if (delImp){
+    const impId = delImp.dataset.delImportacao;
+    const ls = state.Lancamentos.filter(l => String(l.ImportacaoID||'') === String(impId));
+    const imp = (state.Importacoes || []).find(x => String(x.ID) === String(impId));
+    if (!confirm(`Excluir esta importação inteira? Serão removidos ${ls.length} lançamento(s) deste lote. Isso não pode ser desfeito.`)) return;
+    const alteracoes = ls.map(l => ({ colecao:'Lancamentos', op:'delete', item:l }));
+    state.Lancamentos = state.Lancamentos.filter(l => String(l.ImportacaoID||'') !== String(impId));
+    if (imp){ alteracoes.push({ colecao:'Importacoes', op:'delete', item:imp });
+      state.Importacoes = state.Importacoes.filter(x => String(x.ID) !== String(impId)); }
+    try { await mutateMany(alteracoes, 'Importação excluída (' + ls.length + ' lançamento(s)).'); }
+    catch(e) { /* toast já mostrado */ }
+    render(); return;
+  }
   const act = e.target.closest('[data-act]')?.dataset.act; if (!act) return;
   if (act === 'toggle-menu'){ sidebarOpen = !sidebarOpen; render(); return; }
   if (act === 'prev-month'){ month = shiftMonth(month,-1); render(); }
@@ -1359,12 +1649,19 @@ document.addEventListener('click', async (e) => {
   if (act === 'transfer-limite') transferLimiteForm();
   if (act === 'sugerir-orc') sugerirOrcForm();
   if (act === 'share-orc'){
-    const texto = 'Orçamentos de ' + fmtMonth(month) + ':\n' + budgetSummary(state, month)
-      .map(b => '• ' + b.Categoria + ': ' + fmt(b.Utilizado) + ' de ' + fmt(b.Limite) +
+    const orcs = budgetSummary(state, month);
+    if (!orcs.length){ toast('Nenhum orçamento neste mês para compartilhar.', true); return; }
+    const texto = 'Orçamentos de ' + fmtMonth(month) + ':\n' + orcs
+      .map(b => '• ' + (b.Categoria || 'Sem categoria') + ': ' + fmt(b.Utilizado) + ' de ' + fmt(b.Limite) +
         ' (' + amount(b.Percentual).toFixed(0) + '%)').join('\n');
-    if (navigator.share) navigator.share({ text:texto }).catch(()=>{});
-    else if (navigator.clipboard) { await navigator.clipboard.writeText(texto); toast('Resumo copiado.'); }
-    else toast(texto);
+    try {
+      if (navigator.share) await navigator.share({ text:texto });
+      else if (navigator.clipboard) { await navigator.clipboard.writeText(texto); toast('Resumo copiado.'); }
+      else toast(texto);
+    } catch(err) {
+      if (!err || err.name !== 'AbortError')
+        toast('Não consegui compartilhar/copiar: ' + (err.message || err), true);
+    }
   }
   if (act === 'new-transfer') transferContaForm();
   if (act === 'extrato') extratoForm();
@@ -1376,8 +1673,9 @@ document.addEventListener('click', async (e) => {
     else toast('Nenhum lançamento mudou com as regras atuais.');
   }
   if (act === 'gerar-recorrentes'){
+    const ate = new Date(); ate.setDate(ate.getDate() + 60);
     const r = generateRecurring(state, { deISO:todayISO(),
-      ateISO:new Date(Date.now() + 60*864e5).toISOString().slice(0,10), idGen:uid });
+      ateISO:ate.getFullYear()+'-'+String(ate.getMonth()+1).padStart(2,'0')+'-'+String(ate.getDate()).padStart(2,'0'), idGen:uid });
     if (r.criados.length) await mutateMany(r.alteracoes, r.criados.length + ' recorrente(s) gerado(s).');
     else toast('Nada novo para gerar (já estavam lançados).');
   }
@@ -1391,7 +1689,8 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'preview-import'){
     const texto = document.getElementById('import-texto')?.value || '';
-    const conta = document.getElementById('import-conta')?.value || '';
+    importTexto = texto;
+    const conta = document.getElementById('import-conta')?.value || ''; importContaPadrao = conta;
     if (!texto.trim()){
       import2Out = '<p class="warn">⚠ Cole as linhas do extrato ou escolha o arquivo CSV primeiro.</p>';
       render(); toast('Cole as linhas ou escolha o arquivo CSV.', true); return;
@@ -1402,9 +1701,23 @@ document.addEventListener('click', async (e) => {
         ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento) ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
         ${import2Preview.erros.slice(0,10).map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
         ${import2Preview.erros.length > 10 ? `<p class="warn">⚠ …e mais ${import2Preview.erros.length - 10} linha(s) não reconhecida(s).</p>` : ''}
-        ${import2Preview.itens.slice(0,30).map(i=>`<div class="row"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
-          <div class="s">${fmtDate(i.Data)} · ${esc(i.Categoria||'sem categoria')} · ${esc(i.Conta||'')}${i.motivoRevisao ? ' · ' + esc(i.motivoRevisao) : ''}</div></div>
-          <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>`).join('')}
+        <p class="muted">Confira e ajuste categoria, conta, forma, responsável e status de cada lançamento antes de confirmar:</p>
+        ${datalist('cats-imp', cats())}
+        ${import2Preview.itens.slice(0,200).map((i,idx)=>`<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+          <div class="row" style="border:0;padding:0"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
+          <div class="s">${fmtDate(i.Data)}${i.motivoRevisao ? ' · ' + esc(i.motivoRevisao) : ''}</div></div>
+          <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>
+          ${i.duplicado || i.revisar ? '' : `<div class="frow">
+            <label>Categoria<input data-imp-idx="${idx}" data-imp-field="Categoria" list="cats-imp" value="${esc(i.Categoria||'')}"></label>
+            <label>Conta<select data-imp-idx="${idx}" data-imp-field="Conta">${contas().map(c=>`<option ${c===i.Conta?'selected':''}>${esc(c)}</option>`).join('')}</select></label></div>
+          <div class="frow">
+            <label>Tipo<select data-imp-idx="${idx}" data-imp-field="Tipo">${['Entrada','Saída'].map(t=>`<option ${t===i.Tipo?'selected':''}>${t}</option>`).join('')}</select></label>
+            <label>Forma de pagamento<input data-imp-idx="${idx}" data-imp-field="FormaPagamento" value="${esc(i.FormaPagamento||'')}"></label></div>
+          <div class="frow">
+            <label>Responsável<input data-imp-idx="${idx}" data-imp-field="Responsavel" value="${esc(i.Responsavel||'Familiar')}"></label>
+            <label>Status<select data-imp-idx="${idx}" data-imp-field="Status">${['Pago','Recebido','Pendente','Cancelado'].map(t=>`<option ${t===(i.Status||'Pago')?'selected':''}>${t}</option>`).join('')}</select></label></div>`}
+          </div>`).join('')}
+        ${import2Preview.itens.length > 200 ? '<p class="warn">⚠ Mostrando os 200 primeiros para edição; os demais entram com a categoria sugerida.</p>' : ''}
         ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
     } catch (err) {
       import2Preview = null;
@@ -1419,15 +1732,23 @@ document.addEventListener('click', async (e) => {
   if (act === 'confirm-import'){
     if (!import2Preview){ toast('Toque em Ver prévia primeiro.', true); return; }
     try {
-      const r = applyImport(state, import2Preview, { idGen:uid });
-      import2Preview = null; import2Out = '';
-      await mutateMany(r.alteracoes, r.criados.length + ' lançamento(s) importado(s).');
+      const lote = { ID:uid(), Arquivo:importArquivoNome || 'extrato colado', Origem:'CSV',
+        Quantidade:0, ValorTotal:0, DataImportacao:new Date().toISOString(),
+        Responsavel:userEmail || 'Familiar' };
+      const r = applyImport(state, import2Preview, { idGen:uid, importacaoId:lote.ID });
+      lote.Quantidade = r.criados.length;
+      lote.ValorTotal = money(r.criados.reduce((a,l)=>a+amount(l.Valor),0));
+      (state.Importacoes = state.Importacoes || []).push(lote);
+      await mutateMany([{ colecao:'Importacoes', op:'insert', item:lote }, ...r.alteracoes],
+        r.criados.length + ' lançamento(s) importado(s). Lote registrado em Importações realizadas.');
+      import2Preview = null; import2Out = ''; importTexto = ''; importArquivoNome = '';
+      render();
     } catch (err) {
       import2Out = `<p class="neg"><strong>✗ Importação não realizada:</strong> ${esc(err.message || err)}</p>`;
       render(); toast('Erro ao importar: ' + (err.message || err), true);
     }
   }
-  if (act === 'export-csv') baixarArquivo('lancamentos-' + month + '.csv', lancamentosCsv(state, month));
+  if (act === 'export-csv') await baixarArquivo('lancamentos-' + month + '.csv', lancamentosCsv(state, month));
   if (act === 'snapshot-patrimonio'){
     const r = patrimonioSnapshot(state, month, uid);
     await mutateMany(r.alteracoes, 'Patrimônio de ' + fmtMonth(month) + ' registrado: ' + fmt(r.item.SaldoTotal));
@@ -1435,8 +1756,16 @@ document.addEventListener('click', async (e) => {
   if (act === 'reset-demo'){ if (confirm('Restaurar os dados fictícios do demo?')){ state = demoData(); saveDemo(); render(); } }
   if (act === 'refresh'){ try { await sbLoadAll(); render(); toast('Dados atualizados.'); } catch(err){ toast('Erro ao atualizar: '+err.message, true); } }
   if (act === 'logout'){
+    const cfg = getConfig(), ses = getSession();
+    if (cfg && ses?.access_token) {
+      try { await fetchComTimeout(cfg.url.replace(/\/$/,'') + '/auth/v1/logout', {
+        method:'POST', headers:{ apikey:cfg.anonKey, Authorization:'Bearer ' + ses.access_token } }, 5000);
+      } catch {}
+    }
     lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache);
-    mode=''; state=emptyState(); userEmail=''; view='dashboard'; sidebarOpen=false; render();
+    mode=''; state=emptyState(); userEmail=''; view='dashboard'; sidebarOpen=false;
+    import2Preview=null; import2Out=''; importTexto=''; importArquivoNome=''; importContaPadrao='';
+    planilhaDados=null; importPreview=null; recOut=''; extratoConta=''; syncStatus=null; render();
   }
 });
 document.addEventListener('input', (e) => {
@@ -1444,26 +1773,45 @@ document.addEventListener('input', (e) => {
     const el = document.getElementById('search'); el?.focus(); el?.setSelectionRange(pos,pos); }
 });
 document.addEventListener('change', (e) => {
+  if (e.target.dataset && e.target.dataset.impField && import2Preview){
+    const it = import2Preview.itens[Number(e.target.dataset.impIdx)];
+    if (it) it[e.target.dataset.impField] = e.target.value;
+    return;
+  }
+  if (e.target.id === 'import-texto') importTexto = e.target.value;
   if (e.target.id === 'filter-tipo'){ filterTipo = e.target.value; render(); }
   if (e.target.id === 'import-file' && e.target.files?.[0]) previewImport(e.target.files[0]);
-  if (e.target.id === 'import-csv' && e.target.files?.[0])
-    e.target.files[0].text().then(t => { const ta = document.getElementById('import-texto');
+  if (e.target.id === 'import-csv' && e.target.files?.[0]){
+    importArquivoNome = e.target.files[0].name;
+    lerArquivoTexto(e.target.files[0]).then(t => { importTexto = t;
+      const ta = document.getElementById('import-texto');
       if (ta) ta.value = t; toast('Arquivo lido — toque em Ver prévia.'); })
       .catch(err => { import2Out = `<p class="neg"><strong>✗ Não consegui ler o arquivo:</strong> ${esc(err.message || err)}</p>`;
         render(); toast('Erro ao ler o arquivo: ' + (err.message || err), true); });
+  }
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
 async function init(){
   if (window.NF3_FORCE_DEMO && mode !== 'supabase') mode = 'demo';
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>{});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js')
+    .then(reg => reg.addEventListener('updatefound', () =>
+      toast('Nova versão do app disponível: feche e abra de novo para atualizar.')))
+    .catch(()=>{});
   if (mode === 'demo'){ loadDemo(); render(); return; }
   if (mode === 'supabase' && getConfig() && getSession()){
-    userEmail = getSession().email || ''; loadCache(); render();
+    userEmail = getSession().email || '';
+    try { await sbRefreshIfNeeded(); }
+    catch(err){ lsDel(LS.session); lsDel(LS.mode); mode=''; render();
+      toast(err.message, true); return; }
+    loadCache(); render();
     try { await sbLoadAll(); render(); }
     catch(err){ toast('Sem conexão com o Supabase — mostrando cache. '+err.message, true); }
     return;
   }
   mode = ''; render();
 }
+window.addEventListener('error', e => { if (e.message) toast('Erro na tela: ' + e.message, true); });
+window.addEventListener('unhandledrejection', e => {
+  toast('Erro: ' + ((e.reason && e.reason.message) || e.reason || 'desconhecido'), true); });
 init();
