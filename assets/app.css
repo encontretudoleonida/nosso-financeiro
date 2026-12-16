@@ -156,3 +156,23 @@ border-radius:10px;z-index:1100;font-size:12px;max-width:90vw}
  .metric-value{font-size:17px}
  #login{margin:5vh 14px}
 }
+
+/* extrato por dia (v2): um bloco expansível por dia do mês */
+.statement-days{display:flex;flex-direction:column;gap:7px}
+.statement-day{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff}
+.statement-day-head{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;padding:15px;background:#4054b2;color:#fff;border:0;text-align:left;font-size:12px;min-height:48px}
+.statement-day-body{padding:8px 12px}
+.statement-tx{display:grid;grid-template-columns:90px minmax(120px,1fr) 110px 140px;gap:10px;align-items:center;padding:11px 8px;border-bottom:1px solid #edf0f5;font-size:12px}
+.statement-tx:last-child{border-bottom:0}
+.statement-tx small{color:var(--muted)}
+.tx-transfer-in{border-left:4px solid #2476c7;background:#f1f7ff;padding-left:8px}
+.tx-transfer-out{border-left:4px solid #9461c9;background:#f8f3ff;padding-left:8px}
+.tx-amount{font-weight:bold;text-align:right;white-space:nowrap}
+@media(max-width:800px){.statement-tx{grid-template-columns:1fr auto}.statement-tx .tx-date{display:none}.statement-accounts-list{display:flex;overflow:auto}}
+
+/* orçamentos: limites individuais de saldo (débito) e crédito */
+.budget-sources{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.budget-source-box{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#f8f9fc}
+.budget-source-box.saldo{border-left:4px solid var(--green)}
+.budget-source-box.credito{border-left:4px solid #2476c7}
+@media(max-width:640px){.budget-sources{grid-template-columns:1fr}}

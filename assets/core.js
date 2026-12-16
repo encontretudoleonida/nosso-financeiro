@@ -915,17 +915,31 @@ export function buildCardPurchase(state, { cartaoId, descricao, categoria, dataC
 }
 export function statement(state, contaNome) {
   const conta = (state.Contas || []).find(c => String(c.Nome) === String(contaNome));
+  const transfers = state.Transferencias || [];
+  // Igual à v2: a data do extrato é a da efetivação (baixa), com a data do
+  // lançamento como reserva; transferência conta pela direção na conta
+  // (destino entra, origem sai) e espelho de cartão fica fora.
+  const dataExtrato = x => String(x.DataEfetivacao || x.Data || '').slice(0, 10);
   let saldo = money(conta ? conta.SaldoInicial : 0);
   const movs = (state.Lancamentos || [])
     .filter(x => String(x.Conta || '') === String(contaNome) && isSettled(x.Status) &&
       !isCancelled(x.Status) && !isCardMirror(x))
-    .slice().sort((a, b) => String(a.Data).localeCompare(String(b.Data)));
+    .slice().sort((a, b) => dataExtrato(a).localeCompare(dataExtrato(b)));
   const linhas = movs.map(x => {
-    const v = Math.abs(amount(x.Valor) || 0);
-    const sinal = String(x.Tipo) === 'Entrada' ? v : -v;
+    const v = Math.abs(amount(x.Valor) || 0), tipo = String(x.Tipo || '');
+    let sinal, direcao = '';
+    if (tipo.toLowerCase().includes('transfer')) {
+      const tr = transfers.find(t => String(t.ID) === String(x.TransferenciaID));
+      direcao = tr && String(tr.ContaDestino || '') === String(contaNome) ? 'in' : 'out';
+      sinal = direcao === 'in' ? v : -v;
+    } else sinal = tipo === 'Entrada' ? v : (tipo === 'Saída' ? -v : 0);
     saldo = money(saldo + sinal);
-    return { ID: x.ID, Data: x.Data, Descricao: x.Descricao, Categoria: x.Categoria,
-      Tipo: x.Tipo, Valor: money(sinal), SaldoApos: saldo };
+    return { ID: x.ID, Data: dataExtrato(x), DataLancamento: x.Data,
+      Descricao: x.Descricao, Categoria: x.Categoria, Tipo: x.Tipo,
+      FormaPagamento: x.FormaPagamento, Status: x.Status,
+      TransferenciaID: x.TransferenciaID || '', FaturaID: x.FaturaID || '',
+      DirecaoTransferencia: direcao,
+      Valor: money(sinal), SaldoApos: saldo };
   });
   return { conta: contaNome, saldoInicial: money(conta ? conta.SaldoInicial : 0),
     saldoAtual: saldo, linhas };

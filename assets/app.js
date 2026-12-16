@@ -33,6 +33,7 @@ let mode = lsGet(LS.mode) || ''; // 'demo' | 'supabase'
 let state = emptyState();
 let view = 'dashboard';
 let sidebarOpen = false; let extratoConta = '';
+let extratoDiaAberto = ''; let extratoDiaChave = ''; let extratoDiaTodos = '';
 let month = ymOf(new Date());
 let filterTipo = ''; let search = '';
 let cacheAt = null; let userEmail = '';
@@ -397,12 +398,36 @@ function vInicio(){
 }
 function budgetRow(b){
   const pct = amount(b.Percentual);
+  const fontes = b.Fontes || [];
+  // Limites individuais pedidos pelo Bryan: saldo (débito/conta) e crédito
+  // (cartão) separados, cada um com limite, usado e restante — além do total.
+  const grupo = (tipo, titulo) => {
+    const fs = fontes.filter(f => f.TipoFonte === tipo);
+    const limite = fs.reduce((a,f)=>a+amount(f.Limite),0);
+    const usado = fs.reduce((a,f)=>a+amount(f.Utilizado),0);
+    const pend = fs.reduce((a,f)=>a+amount(f.Pendente),0);
+    const restam = limite - usado - pend;
+    const p = limite > 0 ? (usado + pend) / limite * 100 : 0;
+    return `<div class="budget-source-box ${tipo === 'Cartao' ? 'credito' : 'saldo'}">
+      <div class="row" style="border:0;padding:0"><div><div class="t">${titulo}</div>
+      <div class="s">${fs.length ? 'limite <strong>' + fmt(limite) + '</strong> · usado ' + fmt(usado) +
+        (pend ? ' · pendente ' + fmt(pend) : '') : 'sem limite cadastrado'}</div></div>
+      <div class="amt ${restam < 0 ? 'neg' : ''}">${fs.length ? p.toFixed(0) + '%<div class="s">restam ' + fmt(restam) + '</div>' : '—'}</div></div>
+      ${fs.length ? bar(p, restam < 0) : ''}
+      ${fs.map(f=>`<div class="row" style="border:0;padding:2px 0"><span class="s">${esc(f.NomeFonte || titulo)}: limite ${fmt(f.Limite)} · usado ${fmt(f.Utilizado)}${amount(f.Pendente) ? ' · pendente ' + fmt(f.Pendente) : ''}</span><span class="s">restam ${fmt(f.Disponivel)} (${amount(f.Percentual).toFixed(0)}%)</span></div>`).join('')}
+    </div>`;
+  };
   return `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
     <div class="row" style="border:0;padding:0"><div><div class="t">${esc(b.Categoria || (b.Categorias||[]).join(', ') || 'Orçamento')}</div>
-    <div class="s">usado ${fmt(b.Utilizado)} de ${fmt(b.Limite)}${amount(b.Pendente)?' · pendente '+fmt(b.Pendente):''}${amount(b.ComprometidoFuturo)?' · comprometido futuro '+fmt(b.ComprometidoFuturo):''}</div></div>
+    <div class="s">total: usado ${fmt(b.Utilizado)} de ${fmt(b.Limite)}${amount(b.Pendente)?' · pendente '+fmt(b.Pendente):''}${amount(b.ComprometidoFuturo)?' · comprometido futuro '+fmt(b.ComprometidoFuturo):''}</div></div>
     <div class="amt ${b.Excedido?'neg':''}">${pct.toFixed(0)}%<div class="s">restam ${fmt(b.Disponivel)}</div></div></div>
     ${bar(pct, b.Excedido)}
-    ${(b.Fontes||[]).map(f=>`<div class="row" style="border:0;padding:2px 0"><span class="s">${esc(f.TipoFonte)} · ${esc(f.NomeFonte)}: ${fmt(f.Utilizado)} / ${fmt(f.Limite)}</span><span class="s">${amount(f.Percentual).toFixed(0)}%</span></div>`).join('')}
+    <div class="budget-sources">
+      ${grupo('Conta', '🏦 Saldo (débito)')}
+      ${grupo('Cartao', '💳 Crédito')}
+    </div>
+    ${amount(b.SemFonte?.Utilizado) || amount(b.SemFonte?.Pendente)
+      ? `<div class="s" style="margin-top:6px">⚠ gasto sem fonte vinculada: ${fmt(amount(b.SemFonte.Utilizado) + amount(b.SemFonte.Pendente))} (conta no total, fora dos limites individuais)</div>` : ''}
   </div>`;
 }
 
@@ -639,7 +664,67 @@ function vExtratos(){
   const balances = safe(()=>accountBalances(state), []);
   if (!extratoConta && balances.length) extratoConta = balances[0].Nome;
   const st = extratoConta ? safe(()=>statement(state, extratoConta), null) : null;
-  const linhas = st ? st.linhas.filter(l => String(l.Data||'').slice(0,7) === month).slice().reverse() : [];
+  const linhas = st ? st.linhas : [];
+  const doMes = linhas.filter(l => String(l.Data||'').slice(0,7) === month);
+  const semData = linhas.filter(l => !l.Data);
+  const [ano, mes] = month.split('-').map(Number);
+  const diasNoMes = new Date(ano, mes, 0).getDate();
+  const porDia = {};
+  doMes.forEach(l => { (porDia[l.Data] = porDia[l.Data] || []).push(l); });
+  // Ao trocar de conta/mês, abre o dia mais recente com movimentação
+  // (ou hoje, se o mês é o atual) — extrato já nasce aberto por dia.
+  const chave = extratoConta + '|' + month;
+  if (extratoDiaChave !== chave) {
+    extratoDiaChave = chave; extratoDiaTodos = '';
+    const hoje = todayISO();
+    const diasComMov = Object.keys(porDia).sort();
+    extratoDiaAberto = porDia[hoje] ? hoje : (diasComMov[diasComMov.length - 1] || '');
+  }
+  const saldoFimMes = (() => {
+    const ate = linhas.filter(l => l.Data && l.Data <= month + '-31');
+    return ate.length ? ate[ate.length - 1].SaldoApos : (st ? st.saldoInicial : 0);
+  })();
+  const txHTML = l => {
+    const tipo = String(l.Tipo || '');
+    const transf = tipo.toLowerCase().includes('transfer');
+    const cls = tipo === 'Entrada' ? 'tx-entry' : tipo === 'Saída' ? 'tx-exit'
+      : (l.DirecaoTransferencia === 'in' ? 'tx-transfer-in' : 'tx-transfer-out');
+    const rotulo = transf ? (l.DirecaoTransferencia === 'in' ? 'Transferência recebida' : 'Transferência enviada') : tipo;
+    const podeDesfazer = !l.TransferenciaID && !l.FaturaID &&
+      String(l.Categoria || '').toLowerCase().trim() !== 'pagamento de fatura de cartão';
+    return `<div class="statement-tx ${cls}">
+      <span class="tx-date">${fmtDate(l.Data)}</span>
+      <span><b>${esc(l.Descricao || 'Sem descrição')}</b><br>
+      <small>${esc(rotulo)} · ${esc(l.Categoria || 'Sem categoria')}${l.FormaPagamento ? ' · ' + esc(l.FormaPagamento) : ''}</small></span>
+      <span>${esc(l.Status || '')}</span>
+      <span class="tx-amount ${amount(l.Valor) >= 0 ? 'pos' : 'neg'}">${amount(l.Valor) < 0 ? '− ' : '+ '}${fmt(Math.abs(amount(l.Valor)))}
+      <br><small class="muted">saldo ${fmt(l.SaldoApos)}</small>
+      <br><button class="btn small ghost" style="margin-top:5px" data-edit-lanc="${esc(l.ID)}">Abrir</button>${podeDesfazer
+        ? ` <button class="btn small ghost" style="margin-top:5px" data-unsettle="${esc(l.ID)}">Desfazer baixa</button>` : ''}</span>
+    </div>`;
+  };
+  const diaHTML = (data, titulo, txs) => {
+    const subtotal = txs.reduce((a,l)=>a+amount(l.Valor),0);
+    const aberto = extratoDiaAberto === data;
+    const mostrar = extratoDiaTodos === data ? txs : txs.slice(0, 50);
+    return `<div class="statement-day">
+      <button class="statement-day-head" data-extrato-dia="${esc(data)}" aria-expanded="${aberto}">
+        <span>${esc(titulo)} · ${txs.length} movimentação(ões)</span>
+        <b>${txs.length ? fmt(subtotal) : '—'} ${aberto ? '⌃' : '⌄'}</b></button>
+      ${aberto ? `<div class="statement-day-body">${txs.length ? mostrar.map(txHTML).join('') +
+        (txs.length > 50 && extratoDiaTodos !== data
+          ? `<div style="padding:12px 8px;text-align:center"><button class="btn small" data-extrato-dia-todos="${esc(data)}">Mostrar todas (${txs.length})</button></div>` : '')
+        : '<p class="empty">Nenhuma movimentação nesta data.</p>'}</div>` : ''}
+    </div>`;
+  };
+  let dias = '';
+  for (let d = 1; d <= diasNoMes; d++) {
+    const data = month + '-' + String(d).padStart(2,'0');
+    const titulo = new Date(ano, mes - 1, d)
+      .toLocaleDateString('pt-BR', { weekday:'short', day:'2-digit', month:'2-digit', year:'numeric' });
+    dias += diaHTML(data, titulo, porDia[data] || []);
+  }
+  if (semData.length) dias += diaHTML('sem-data', 'Sem data', semData);
   return `<div class="statement-legend">
     <span class="legend-chip"><i class="legend-dot" style="background:#18834d"></i>Entrada</span>
     <span class="legend-chip"><i class="legend-dot" style="background:#c34b3b"></i>Saída</span>
@@ -650,13 +735,11 @@ function vExtratos(){
     <section class="card statement-accounts"><h2>Contas correntes</h2>
     ${balances.length ? balances.map(c=>`<button class="statement-account ${c.Nome===extratoConta?'active':''}" data-extrato-conta="${esc(c.Nome)}">
       <span>${esc(c.Nome)}</span><span class="balance ${amount(c.SaldoAtual)>=0?'pos':'neg'}">${fmt(c.SaldoAtual)}</span></button>`).join('')
-      : '<p class="empty">Nenhuma conta.</p>'}</section>
+      : '<p class="empty">Nenhuma conta.</p>'}
+    ${st ? `<p class="muted" style="padding:10px 0 0">Saldo calculado da conta: <strong>${fmt(saldoFimMes)}</strong></p>` : ''}</section>
     <section class="card"><h2>Extrato${extratoConta ? ' — ' + esc(extratoConta) : ''} · ${fmtMonth(month)}</h2>
-    ${st ? `<p class="muted">Saldo inicial ${fmt(st.saldoInicial)} · saldo atual <strong>${fmt(st.saldoAtual)}</strong></p>` : ''}
-    ${linhas.length ? linhas.map(l=>`<div class="row ${amount(l.Valor)>=0?'tx-entry':'tx-exit'}"><div><div class="t">${esc(l.Descricao||'')}</div>
-      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Status||'')}</div></div>
-      <div class="amt ${amount(l.Valor)>=0?'pos':'neg'}">${fmt(l.Valor)}<div class="s">saldo ${fmt(l.SaldoApos)}</div></div></div>`).join('')
-      : '<p class="empty">Sem movimentos neste mês.</p>'}
+    ${st ? `<p class="muted">Saldo inicial ${fmt(st.saldoInicial)} · saldo no fim do mês <strong>${fmt(saldoFimMes)}</strong> · saldo atual <strong>${fmt(st.saldoAtual)}</strong></p>
+    <div class="statement-days">${dias}</div>` : '<p class="empty">Selecione uma conta.</p>'}
     </section>
   </div>`;
 }
@@ -1224,7 +1307,12 @@ async function confirmDelete(col, id){
 // ---------- eventos / início ----------
 document.addEventListener('click', async (e) => {
   const nav = e.target.closest('[data-nav]'); if (nav){ view = nav.dataset.nav; sidebarOpen = false; render(); window.scrollTo(0,0); return; }
-  const ec = e.target.closest('[data-extrato-conta]'); if (ec){ extratoConta = ec.dataset.extratoConta; render(); return; }
+  const ec = e.target.closest('[data-extrato-conta]'); if (ec){ extratoConta = ec.dataset.extratoConta; extratoDiaChave = ''; render(); return; }
+  const ed = e.target.closest('[data-extrato-dia]');
+  if (ed){ const d = ed.dataset.extratoDia;
+    extratoDiaAberto = extratoDiaAberto === d ? '' : d; extratoDiaTodos = ''; render(); return; }
+  const edt = e.target.closest('[data-extrato-dia-todos]');
+  if (edt){ extratoDiaTodos = edt.dataset.extratoDiaTodos; render(); return; }
   const edit = e.target.closest('[data-edit]'); if (edit){ const [col,id] = edit.dataset.edit.split(/:(.+)/);
     const item = state[col].find(x=>String(x.ID)===id);
     if (col === 'Orcamentos') budgetForm(item); else genericForm(col, item); return; }
