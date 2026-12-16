@@ -17,7 +17,8 @@ let view = 'dashboard';
 let sidebarOpen = false; let extratoConta = '';
 let extratoDiaAberto = ''; let extratoDiaChave = ''; let extratoDiaTodos = '';
 let month = ymOf(new Date());
-let filterTipo = ''; let search = '';
+let filterTipo = ''; let filterStatus = ''; let search = '';
+let billsDays = 30; let repTipo = 'relatorioMensal'; let repCategoria = ''; let repConta = ''; let repCartao = '';
 let cacheAt = null; let userEmail = '';
 let importPreview = null; let planilhaDados = null; let planilhaBusy = false;
 let import2Out = ''; let import2Preview = null; let recOut = '';
@@ -350,6 +351,7 @@ function monthBar(){
   return `<div class="toolbar" role="group" aria-label="Mês">
     <button class="btn small" data-act="prev-month" aria-label="Mês anterior">‹</button>
     <strong style="align-self:center">${fmtMonth(month)}</strong>
+    <input type="month" id="global-month" value="${esc(month)}" aria-label="Escolher mês" style="width:auto">
     <button class="btn small" data-act="next-month" aria-label="Próximo mês">›</button>
     ${mode==='supabase' ? `<button class="btn small" data-act="refresh">↻ Atualizar</button><span class="muted">${cacheAt ? 'atualizado ' + new Date(cacheAt).toLocaleString('pt-BR') : ''}</span>` : ''}
   </div>`;
@@ -512,6 +514,7 @@ function vLancamentos(){
   const list = state.Lancamentos.filter(l =>
     String(l.Data||'').slice(0,7) === month &&
     (!filterTipo || l.Tipo === filterTipo) &&
+    (!filterStatus || l.Status === filterStatus) &&
     (!q || normalize([l.Descricao,l.Categoria,l.Conta].join(' ')).includes(q)))
     .sort((a,b)=>String(b.Data).localeCompare(String(a.Data)));
   const totE = list.filter(l=>l.Tipo==='Entrada').reduce((a,l)=>a+amount(l.Valor),0);
@@ -519,7 +522,9 @@ function vLancamentos(){
   return `<div class="toolbar">
       <input class="grow" id="search" type="search" placeholder="Buscar descrição, categoria, conta…" value="${esc(search)}" aria-label="Buscar lançamentos">
       <select id="filter-tipo" aria-label="Filtrar por tipo" style="width:auto">
-        <option value="">Todos</option>${['Entrada','Saída','Transferência'].map(t=>`<option ${filterTipo===t?'selected':''}>${t}</option>`).join('')}</select>
+        <option value="">Todos os tipos</option>${optionsHTML(['Entrada','Saída','Transferência'],filterTipo)}</select>
+      <select id="filter-status" aria-label="Filtrar por status" style="width:auto">
+        <option value="">Todos os status</option>${optionsHTML(sortPt([...new Set(state.Lancamentos.map(l=>l.Status).filter(Boolean))]),filterStatus)}</select>
       <button class="btn primary" data-act="new-lanc">+ Novo</button>
       <button class="btn" data-act="new-transfer">⇆ Transferir entre contas</button>
       <button class="btn ghost" data-act="extrato">Extrato da conta</button></div>
@@ -604,19 +609,22 @@ function vCartao(){
 // ---------- Contas a pagar (planejamento da v3) ----------
 function vContasPagar(){
   const fc = safe(()=>forecastMonths(state, todayISO(), 6), []);
-  const plan = safe(()=>paymentPlan(state, todayISO(), 60), []);
-  return `<section class="card"><h2>Previsão dos próximos meses</h2>
+  const plan = safe(()=>paymentPlan(state, todayISO(), billsDays), []);
+  return `<div class="toolbar"><label style="margin:0">Período
+    <select id="bills-days" style="width:auto">${[[7,'Próximos 7 dias'],[15,'Próximos 15 dias'],[30,'Próximos 30 dias'],[60,'Próximos 60 dias']]
+      .map(([v,l])=>`<option value="${v}" ${billsDays===v?'selected':''}>${l}</option>`).join('')}</select></label></div>
+  <section class="card"><h2>Previsão dos próximos meses</h2>
   ${fc.length ? fc.map(m=>`<div style="padding:8px 0;border-bottom:1px solid var(--line)">
     <div class="row" style="border:0;padding:0"><div><div class="t">${fmtMonth(m.mes)}</div>
     <div class="s">entradas previstas ${fmt(m.entradasPrevistas)} · saídas previstas ${fmt(m.saidasPrevistas)} · faturas ${fmt(m.faturas)}</div></div>
     <div class="amt ${amount(m.saldoProjetado)>=0?'pos':'neg'}">${fmt(m.saldoProjetado)}</div></div>
     ${(m.eventos||[]).slice(0,5).map(e=>`<div class="row" style="border:0;padding:2px 0"><span class="s">${fmtDate(e.data)} · ${esc(e.descricao)}</span><span class="s">${fmt(e.valor)}</span></div>`).join('')}
   </div>`).join('') : '<p class="empty">Sem dados para previsão.</p>'}</section>
-  <section class="card"><h2>Plano de pagamento (60 dias, por prioridade)</h2>
+  <section class="card"><h2>Plano de pagamento (${billsDays} dias, por prioridade)</h2>
   ${plan.length ? plan.map((p,i)=>`<div class="row"><div><div class="t">${i+1}. ${esc(p.descricao)}</div>
     <div class="s">vence ${fmtDate(p.vencimento)} · ${esc(p.origem||'')} ${p.atrasado?'<span class="neg">· atrasado</span>':''} · saldo após: ${fmt(p.saldoApos)}</div></div>
     <div class="amt">${fmt(p.valor)}${p.origem==='lancamento' ? `<div><button class="btn small" data-settle="${esc(p.id)}">Baixar</button></div>`
-      : p.origem==='fatura' ? `<div><button class="btn small" data-pay-fatura="${esc(p.id)}">Pagar fatura</button></div>` : ''}</div></div>`).join('') : '<p class="empty">Nada a pagar nos próximos 60 dias.</p>'}</section>`;
+      : p.origem==='fatura' ? `<div><button class="btn small" data-pay-fatura="${esc(p.id)}">Pagar fatura</button></div>` : ''}</div></div>`).join('') : '<p class="empty">Nada a pagar no período escolhido.</p>'}</section>`;
 }
 function vMetas(){
   return `<section class="card"><h2>Minhas metas</h2>
@@ -681,7 +689,35 @@ function vRegras(){
 }
 function vRelatorios(){
   const ms = safe(()=>monthlySummary(state, month), {});
-  return `<section class="card"><h2>Insights</h2>
+  const filtrados = state.Lancamentos.filter(l =>
+    String(l.Data||'').slice(0,7) === month &&
+    (!repCategoria || l.Categoria === repCategoria) &&
+    (!repConta || l.Conta === repConta) &&
+    (!repCartao || String(l.CartaoID||'') === String(repCartao)));
+  const fEntradas = filtrados.filter(l=>l.Tipo==='Entrada').reduce((a,l)=>a+amount(l.Valor),0);
+  const fSaidas = filtrados.filter(l=>l.Tipo==='Saída').reduce((a,l)=>a+amount(l.Valor),0);
+  const filtroAtivo = repCategoria || repConta || repCartao;
+  return `<section class="card"><h2>Filtros do relatório</h2>
+    <div class="frow">
+    <label>Tipo de relatório<select id="rep-tipo">${optionsHTML([
+      {value:'relatorioMensal',label:'Mensal consolidado'},{value:'porCategoria',label:'Por categoria'},
+      {value:'porCartao',label:'Por cartão / fatura'},{value:'parcelas',label:'Parcelas restantes'}],repTipo)}</select></label>
+    <label>Categoria<select id="rep-categoria"><option value="">Todas</option>${optionsHTML(cats(),repCategoria)}</select></label></div>
+    <div class="frow">
+    <label>Conta<select id="rep-conta"><option value="">Todas</option>${optionsHTML(contas(),repConta)}</select></label>
+    <label>Cartão<select id="rep-cartao"><option value="">Todos</option>${optionsHTML(cartoesOpts(),repCartao)}</select></label></div>
+    ${filtroAtivo ? `<p class="muted">Com os filtros: ${filtrados.length} lançamento(s) · entradas <strong class="pos">${fmt(fEntradas)}</strong> · saídas <strong class="neg">${fmt(fSaidas)}</strong> · resultado <strong>${fmt(fEntradas-fSaidas)}</strong></p>` : ''}
+    ${repTipo==='porCategoria' ? `<h3>Gastos por categoria</h3>${Object.entries(safe(()=>gastoPorCategoriaMes(state, month),{}))
+      .filter(([c])=>!repCategoria || c===repCategoria).sort((a,b)=>amount(b[1])-amount(a[1]))
+      .map(([c,v])=>`<div class="row"><span>${esc(c)}</span><span class="amt">${fmt(v)}</span></div>`).join('') || '<p class="empty">Sem gastos no mês.</p>'}` : ''}
+    ${repTipo==='porCartao' ? `<h3>Faturas por cartão</h3>${state.Faturas
+      .filter(f=>String(f.Competencia).slice(0,7)===month && (!repCartao || String(f.CartaoID)===String(repCartao)))
+      .map(f=>`<div class="row"><span>${esc(state.Cartoes.find(c=>String(c.ID)===String(f.CartaoID))?.Nome||'Cartão')} · ${fmtMonth(f.Competencia)} · ${esc(f.Status||'')}</span><span class="amt">${fmt(f.ValorTotal)}</span></div>`).join('') || '<p class="empty">Nenhuma fatura no mês.</p>'}` : ''}
+    ${repTipo==='parcelas' ? `<h3>Parcelas restantes</h3>${state.ComprasCartao
+      .filter(x=>amount(x.TotalParcelas)>1 && (!repCartao || String(x.CartaoID)===String(repCartao)) && (!repCategoria || x.Categoria===repCategoria))
+      .map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div><div class="s">parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} · competência ${esc(x.CompetenciaFatura||'')}</div></div><span class="amt">${fmt(x.ValorParcela ?? x.Valor)}</span></div>`).join('') || '<p class="empty">Nenhuma compra parcelada.</p>'}` : ''}
+  </section>
+  <section class="card"><h2>Insights</h2>
   ${safe(()=>insights(state, month, todayISO()),[]).map(t=>`<p class="muted">• ${esc(t)}</p>`).join('') || '<p class="empty">Sem insights.</p>'}</section>
   <section class="card"><h2>Resumo de ${fmtMonth(month)}</h2>
     <p>${esc(ms.texto || 'Sem resumo para este mês.')}</p>
@@ -727,7 +763,7 @@ function vImportacoes(){
     CSV genérico (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
     Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
     PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
-    <label>Conta padrão<select id="import-conta">${contas().map(c=>`<option ${c===importContaPadrao?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
+    <label>Conta padrão<select id="import-conta">${contas().length ? optionsHTML(contas(),importContaPadrao || contas()[0]) : '<option value="">Cadastre uma conta primeiro</option>'}</select></label>
     <label>Arquivo CSV<input type="file" id="import-csv" accept=".csv,text/csv,text/plain"></label>
     <label>Ou cole as linhas<textarea id="import-texto" rows="4" placeholder="15/12/2026 Mercado -250,50">${esc(importTexto)}</textarea></label>
     ${importArquivoNome ? `<p class="muted">Arquivo: ${esc(importArquivoNome)}</p>` : ''}
@@ -1129,8 +1165,41 @@ function openModal(title, bodyHtml, onSubmit){
   bg.querySelector('input,select,textarea')?.focus();
 }
 function closeModal(){ document.getElementById('modal-bg')?.remove(); }
-const cats = () => [...new Set([...state.Categorias.map(c=>c.Nome), ...state.Lancamentos.map(l=>l.Categoria)].filter(Boolean))];
-const contas = () => state.Contas.map(c=>c.Nome).filter(Boolean);
+// Listas dos formulários (paridade v2): selects reais com os cadastros,
+// nunca datalist (no iPhone ele não abre lista nenhuma — foi o que o Bryan
+// viu). Valor legado/inativo atual é preservado pelo selectField.
+const sortPt = arr => [...arr].sort((a,b)=>String(a).localeCompare(String(b),'pt-BR'));
+const isAtivo = x => !(x && (x.Ativa === false || x.Ativo === false ||
+  String(x.Ativa).toLowerCase() === 'false' || String(x.Ativo).toLowerCase() === 'false'));
+const tipoCategoria = v => { const t = normalize(v);
+  return ['entrada','receita','income'].includes(t) ? 'Entrada'
+    : ['saida','despesa','expense'].includes(t) ? 'Saída'
+    : ['ambos','both','neutro'].includes(t) ? 'Ambos' : ''; };
+// Categorias cadastradas ativas compatíveis com a direção (igual à v2);
+// sem cadastro compatível, cai para as categorias já usadas nos lançamentos.
+const cats = (direcao) => {
+  const cadastradas = state.Categorias.filter(c => isAtivo(c) && c.Nome &&
+    (!direcao || ['Ambos',direcao].includes(tipoCategoria(c.Tipo)))).map(c => c.Nome);
+  const usadas = [...state.Lancamentos.map(l=>l.Categoria),
+    ...state.ComprasCartao.map(x=>x.Categoria)].filter(Boolean);
+  return sortPt([...new Set(cadastradas.length ? cadastradas : usadas)]);
+};
+const contas = () => sortPt([...new Set(state.Contas.filter(isAtivo).map(c=>c.Nome).filter(Boolean))]);
+const cartoesOpts = () => state.Cartoes.filter(isAtivo)
+  .map(c => ({ value:c.ID, label:c.Nome || c.ID }));
+const responsaveis = () => sortPt([...new Set(['Familiar','Bryan',
+  ...['Lancamentos','Contas','Cartoes','Orcamentos','Recorrentes','ComprasCartao','Metas']
+    .flatMap(col => (state[col]||[]).map(x => x.Responsavel))].filter(Boolean))]);
+const FORMAS_PAGAMENTO = ['Pix','Dinheiro','Débito','Crédito à vista','Crédito parcelado','Crédito','Transferência','Boleto','Outro'];
+const statusLanc = tipo => tipo === 'Entrada' ? ['Pendente','Recebido','Cancelado']
+  : tipo === 'Transferência' ? ['Pendente','Pago','Recebido','Cancelado']
+  : ['Pendente','Pago','Cancelado'];
+const optionsHTML = (options, value) => {
+  const opts = options.map(o => typeof o === 'string' ? { value:o, label:o } : o);
+  if (value !== '' && value != null && !opts.some(o => String(o.value) === String(value)))
+    opts.push({ value:String(value), label:String(value) + ' (atual)' });
+  return opts.map(o => `<option value="${esc(o.value)}" ${String(o.value)===String(value)?'selected':''}>${esc(o.label)}</option>`).join('');
+};
 function field(name, label, value='', type='text', extra=''){
   return `<label>${label}<input name="${name}" type="${type}" value="${esc(value ?? '')}" ${extra}></label>`;
 }
@@ -1138,77 +1207,131 @@ function moneyField(name, label, value=''){
   const v = value === '' || value == null ? '' : String(amount(value)).replace('.', ',');
   return `<label>${label} (R$)<input name="${name}" inputmode="decimal" placeholder="0,00" value="${esc(v)}"></label>`;
 }
-function selectField(name, label, options, value=''){
-  const valores = options.map(o => String(typeof o === 'string' ? o : o.value));
-  if (value !== '' && value != null && !valores.includes(String(value)))
-    options = [...options, { value:String(value), label:String(value) + ' (atual)' }];
-  return `<label>${label}<select name="${name}">${options.map(o=>{
-    const val = typeof o === 'string' ? o : o.value; const lab = typeof o === 'string' ? o : o.label;
-    return `<option value="${esc(val)}" ${String(val)===String(value)?'selected':''}>${esc(lab)}</option>`;}).join('')}</select></label>`;
+function selectField(name, label, options, value='', extra=''){
+  return `<label>${label}<select name="${name}" ${extra}>${optionsHTML(options, value)}</select></label>`;
 }
-function datalist(id, options){ return `<datalist id="${id}">${options.map(o=>`<option value="${esc(o)}">`).join('')}</datalist>`; }
+// Select com lista real + campo opcional para digitar um valor novo
+// (categoria/responsável novos sem sair do formulário, como o datalist
+// permitia digitar — mas agora a lista abre de verdade no celular).
+function listField(name, label, options, value='', novaLabel='ou digite uma nova', extra=''){
+  return `<div><label>${label}<select name="${name}" ${extra}>${optionsHTML(options, value)}</select></label>
+    <label class="muted" style="font-weight:400">${novaLabel}<input name="${name}__nova" autocomplete="off" placeholder="deixe vazio para usar a lista"></label></div>`;
+}
+const resolveList = (data, name) => String(data[name + '__nova'] || '').trim() || data[name] || '';
 
 function lancForm(item){
   const l = item || { Data: todayISO(), Tipo:'Saída', Status:'Pendente', FormaPagamento:'Pix' };
+  const direcao = l.Tipo === 'Entrada' ? 'Entrada' : 'Saída';
   openModal(item ? 'Editar lançamento' : 'Novo lançamento', `
-    <div class="frow">${selectField('Tipo','Tipo',['Entrada','Saída','Transferência'],l.Tipo)}${field('Data','Data (data da transação)',l.Data,'date','required')}</div>
+    <div class="frow">${selectField('Tipo','Tipo',['Entrada','Saída','Transferência'],l.Tipo,'id="lanc-tipo"')}${field('Data','Data (data da transação)',l.Data,'date','required')}</div>
     <label>Descrição<input name="Descricao" id="lanc-desc" required value="${esc(l.Descricao||'')}" autocomplete="off"></label>
     <p class="muted" id="cat-suggest" aria-live="polite"></p>
-    <div class="frow"><label>Categoria<input name="Categoria" id="lanc-cat" list="cats" value="${esc(l.Categoria||'')}"></label>
-    <label>Conta<input name="Conta" list="contas" value="${esc(l.Conta||'')}"></label></div>
-    ${datalist('cats', cats())}${datalist('contas', contas())}
+    <div class="frow">${listField('Categoria','Categoria',cats(direcao),l.Categoria||'','ou digite uma nova categoria','id="lanc-cat"')}
+    ${selectField('Conta','Conta',contas(),l.Conta||'')}</div>
     <div class="frow">${moneyField('Valor','Valor',l.Valor)}
-    ${selectField('FormaPagamento','Forma de pagamento',['Pix','Débito','Crédito à vista','Crédito parcelado','Dinheiro','Transferência','Boleto'],l.FormaPagamento)}</div>
-    <div class="frow">${selectField('Status','Status',['Pendente','Pago','Recebido','Cancelado'],l.Status)}
-    ${field('Vencimento','Vencimento (se pendente)',l.Vencimento||'','date')}</div>
-    <div class="frow">${field('Responsavel','Responsável',l.Responsavel||'')}${field('Observacoes','Observações',l.Observacoes||'')}</div>
-    <p class="muted">Crédito à vista entra no orçamento do mês da compra; parcelado não entra no orçamento.</p>`,
+    ${selectField('FormaPagamento','Forma de pagamento',FORMAS_PAGAMENTO,l.FormaPagamento)}</div>
+    <div class="frow">${selectField('CartaoID','Cartão (se crédito)',[{value:'',label:'— nenhum —'},...cartoesOpts()],l.CartaoID||'')}
+    ${selectField('Status','Status',statusLanc(l.Tipo),l.Status,'id="lanc-status"')}</div>
+    <div class="frow">${field('Vencimento','Vencimento (se pendente)',l.Vencimento||'','date')}
+    ${field('DataEfetivacao','Data do pagamento/recebimento',l.DataEfetivacao||'','date')}</div>
+    <div class="frow">${field('Competencia','Competência',String(l.Competencia||l.Data||todayISO()).slice(0,7),'month')}
+    ${listField('Responsavel','Responsável',responsaveis(),l.Responsavel||'Familiar','ou digite outro responsável')}</div>
+    ${field('Observacoes','Observações',l.Observacoes||'')}
+    <p class="muted">Crédito à vista entra no orçamento do mês da compra; parcelado não entra no orçamento. Para compra no cartão com parcelas, use Cartões → Nova compra.</p>`,
   async (data) => {
     if (!(amount(data.Valor) > 0)) throw new Error('Valor deve ser maior que zero.');
-    const novo = { ...l, ...data, Valor: money(amount(data.Valor)), ID: l.ID || uid(),
+    const categoria = resolveList(data,'Categoria');
+    if (!categoria) throw new Error('Selecione ou digite a categoria.');
+    if (!data.Conta) throw new Error('Selecione a conta (cadastre uma em Contas, se ainda não tiver).');
+    const novo = { ...l, ...data, Categoria:categoria,
+      Responsavel: resolveList(data,'Responsavel') || 'Familiar',
+      Valor: money(amount(data.Valor)), ID: l.ID || uid(),
       ParcelaAtual: Math.max(1, parseInt(l.ParcelaAtual, 10) || 1),
       TotalParcelas: Math.max(1, parseInt(l.TotalParcelas, 10) || 1) };
+    delete novo.Categoria__nova; delete novo.Responsavel__nova;
+    if (!novo.CartaoID) delete novo.CartaoID;
     if (!novo.Vencimento) delete novo.Vencimento;
+    if (!novo.DataEfetivacao) delete novo.DataEfetivacao;
+    if (!novo.Competencia) novo.Competencia = String(novo.Data||'').slice(0,7);
     const check = safe(()=>validateLancamento(novo, state), null);
     const erros = Array.isArray(check) ? check : (check?.erros || check?.errors || []);
     if (erros?.length) throw new Error(erros.join(' '));
     if (item) await mutate('Lancamentos','update',novo,()=>{ state.Lancamentos = state.Lancamentos.map(x=>x.ID===novo.ID?novo:x); });
     else await mutate('Lancamentos','insert',novo,()=>{ state.Lancamentos.push(novo); });
   });
-  const desc = document.getElementById('lanc-desc'), cat = document.getElementById('lanc-cat'), hint = document.getElementById('cat-suggest');
+  const desc = document.getElementById('lanc-desc'), cat = document.getElementById('lanc-cat'),
+    catNova = document.querySelector('[name="Categoria__nova"]'),
+    hint = document.getElementById('cat-suggest'), tipo = document.getElementById('lanc-tipo'),
+    status = document.getElementById('lanc-status');
   desc?.addEventListener('input', () => {
     const s = safe(()=>suggestCategory(desc.value, state), null);
     if (s?.categoria){ hint.textContent = `Categoria sugerida: ${s.categoria}${s.motivo ? ' ('+s.motivo+')' : ''}`;
-      if (!cat.value || cat.dataset.auto === '1'){ cat.value = s.categoria; cat.dataset.auto = '1'; } }
+      if (cat && [...cat.options].some(o => o.value === s.categoria) &&
+          (!cat.value || cat.dataset.auto === '1')){ cat.value = s.categoria; cat.dataset.auto = '1';
+          if (catNova) catNova.value = ''; } }
     else hint.textContent = '';
   });
-  cat?.addEventListener('input', () => { cat.dataset.auto = ''; });
+  cat?.addEventListener('change', () => { cat.dataset.auto = ''; });
+  // Trocar o Tipo recarrega categorias compatíveis e status (igual à v2).
+  tipo?.addEventListener('change', () => {
+    if (cat){ const cur = cat.value;
+      cat.innerHTML = optionsHTML(cats(tipo.value === 'Entrada' ? 'Entrada' : 'Saída'), cur);
+      if (![...cat.options].some(o => o.value === cur)) cat.selectedIndex = 0; }
+    if (status){ const cur = status.value, opts = statusLanc(tipo.value);
+      status.innerHTML = optionsHTML(opts, opts.includes(cur) ? cur : opts[0]); }
+  });
 }
 
 // editor genérico para as demais coleções
 const SPECS = {
-  Metas: [['Nome','Nome da meta','text'],['ValorAlvo','Valor alvo','money'],['ValorAtual','Valor atual','money'],['DataAlvo','Data alvo','date'],['Conta','Conta','text']],
-  Contas: [['Nome','Nome','text'],['Tipo','Tipo','text'],['SaldoInicial','Saldo inicial','money'],['Responsavel','Responsável','text']],
-  Recorrentes: [['Descricao','Descrição','text'],['Tipo','Tipo','select:Saída,Entrada'],['Categoria','Categoria','text'],['Conta','Conta','text'],['FormaPagamento','Forma de pagamento','text'],['Valor','Valor','money'],['DiaVencimento','Dia do vencimento','number'],['Frequencia','Frequência','select:Mensal,Semanal,Anual'],['Responsavel','Responsável','text']],
-  Cartoes: [['Nome','Nome','text'],['Emissor','Emissor/banco','text'],['LimiteTotal','Limite total','money'],['DisponivelInicial','Disponível inicial','money'],['DiaFechamento','Dia de fechamento','number'],['DiaVencimento','Dia de vencimento','number'],['Responsavel','Responsável','text']],
-  ComprasCartao: [['Descricao','Descrição','text'],['Data','Data da compra','date'],['Categoria','Categoria','text'],['Valor','Valor','money'],['ValorTotal','Valor total','money'],['ValorParcela','Valor da parcela','money'],['CompetenciaFatura','Competência da fatura (aaaa-mm)','text'],['ParcelaAtual','Parcela atual','number'],['TotalParcelas','Total de parcelas (1 = à vista)','number'],['Status','Status','select:Aberta,Paga,Cancelada'],['Responsavel','Responsável','text']],
-  Orcamentos: [['Categoria','Categoria','text'],['Mes','Mês (aaaa-mm)','text'],['Limite','Limite mensal','money'],['Responsavel','Responsável','text']],
-  Categorias: [['Nome','Nome da categoria','text'],['Tipo','Tipo','select:Saída,Entrada'],['Responsavel','Responsável','text']],
-  Faturas: [['Competencia','Competência (aaaa-mm)','text'],['ValorTotal','Valor total','money'],['Vencimento','Vencimento','date'],['Status','Status','select:Aberta,Paga'],['ContaPagamento','Conta de pagamento','text']],
-  RegrasCategoria: [['Padrao','Padrão na descrição (contém)','text'],['Categoria','Categoria aplicada','text']]
+  Metas: [['Nome','Nome da meta','text'],['Tipo','Tipo','select:Poupança,Fundo,Quitação de dívida,Outro'],['ValorAlvo','Valor alvo','money'],['ValorAtual','Valor atual','money'],['DataAlvo','Data alvo','date'],['Conta','Conta','conta'],['Responsavel','Responsável','responsavel']],
+  Contas: [['Nome','Nome','text'],['Tipo','Tipo','select:Conta corrente,Poupança,Dinheiro,Aplicação,Carteira digital'],['SaldoInicial','Saldo inicial','money'],['Ativa','Ativa?','bool'],['Responsavel','Responsável','responsavel']],
+  Recorrentes: [['Descricao','Descrição','text'],['Tipo','Tipo','select:Saída,Entrada'],['Categoria','Categoria','categoria'],['Conta','Conta','conta'],['CartaoID','Cartão (se crédito)','cartao'],['FormaPagamento','Forma de pagamento','forma'],['Valor','Valor','money'],['DiaVencimento','Dia do vencimento','number'],['Frequencia','Frequência','select:Mensal,Semanal,Quinzenal,Anual,Parcelado'],['DataInicio','Início','date'],['DataFim','Fim (opcional)','date'],['TotalParcelas','Total de parcelas (se parcelado)','number'],['Prioridade','Prioridade','select:Essencial,Importante,Opcional'],['Ativo','Ativo?','bool'],['Responsavel','Responsável','responsavel']],
+  Cartoes: [['Nome','Nome','text'],['Emissor','Emissor/banco','select:PicPay,Nubank,Bradesco,Banco do Brasil,Itaú,Santander,Caixa,Inter,C6 Bank,Mercado Pago,Sicredi,Sicoob,Outro'],['Titular','Titular','text'],['FinalCartao','Últimos 4 dígitos','text'],['LimiteTotal','Limite total','money'],['DisponivelInicial','Disponível inicial','money'],['DiaFechamento','Dia de fechamento','number'],['DiaVencimento','Dia de vencimento','number'],['ContaPagamento','Conta de pagamento','conta'],['Ativo','Ativo?','bool'],['Responsavel','Responsável','responsavel']],
+  ComprasCartao: [['Descricao','Descrição','text'],['Data','Data da compra','date'],['Estabelecimento','Estabelecimento','text'],['Categoria','Categoria','categoria'],['Valor','Valor','money'],['ValorTotal','Valor total','money'],['ValorParcela','Valor da parcela','money'],['CompetenciaFatura','Competência da fatura','mes'],['ParcelaAtual','Parcela atual','number'],['TotalParcelas','Total de parcelas (1 = à vista)','number'],['Status','Status','select:Aberta,Parcial,Paga,Cancelada'],['Responsavel','Responsável','responsavel']],
+  Orcamentos: [['Categoria','Categoria','categoria'],['Mes','Mês','mes'],['Limite','Limite mensal','money'],['Responsavel','Responsável','responsavel']],
+  Categorias: [['Nome','Nome da categoria','text'],['Tipo','Tipo','select:Saída,Entrada,Neutro'],['CategoriaPai','Categoria principal (pai)','categoria-pai'],['Ativa','Ativa?','bool']],
+  Faturas: [['Competencia','Competência','mes'],['ValorTotal','Valor total','money'],['Vencimento','Vencimento','date'],['Status','Status','select:Aberta,Parcial,Paga,Cancelada'],['ContaPagamento','Conta de pagamento','conta'],['DataPagamento','Data do pagamento','date']],
+  RegrasCategoria: [['Nome','Nome da regra','text'],['Operador','Operador','select:contem,igual,comecaCom,nao contem'],['Padrao','Texto a buscar na descrição','text'],['Categoria','Categoria aplicada','categoria'],['Conta','Conta (opcional)','conta-opcional'],['Prioridade','Prioridade (menor = primeiro)','number'],['Ativo','Ativa?','bool']]
 };
 function genericForm(col, item){
   const spec = SPECS[col]; if (!spec) return;
   const it = item || { Data: todayISO(), Mes: month, TotalParcelas: 1, ParcelaAtual: 1, Status: col==='ComprasCartao' ? 'Aberta' : undefined };
-  const cardField = col === 'ComprasCartao'
-    ? selectField('CartaoID','Cartão', state.Cartoes.map(c=>({value:c.ID,label:c.Nome||c.ID})), it.CartaoID || state.Cartoes[0]?.ID) : '';
-  openModal((item ? 'Editar ' : 'Novo ') + col.replace(/([a-z])([A-Z])/g,'$1 $2'), cardField + spec.map(([name,label,type]) => {
+  const cardField = ['ComprasCartao','Faturas'].includes(col)
+    ? selectField('CartaoID','Cartão', cartoesOpts(), it.CartaoID || cartoesOpts()[0]?.value) : '';
+  const campoLista = ([name,label,type]) => {
     if (type === 'money') return moneyField(name, label, it[name]);
+    if (type === 'categoria') return listField(name, label, cats(col==='ComprasCartao' ? 'Saída' : undefined), it[name] || '');
+    if (type === 'categoria-pai') return selectField(name, label,
+      [{value:'',label:'— nenhuma —'}, ...cats().filter(c => c !== it.Nome)], it[name] || '');
+    if (type === 'conta') return selectField(name, label, contas(), it[name] || contas()[0] || '');
+    if (type === 'conta-opcional') return selectField(name, label,
+      [{value:'',label:'Qualquer conta'}, ...contas()], it[name] || '');
+    if (type === 'cartao') return selectField(name, label,
+      [{value:'',label:'— nenhum —'}, ...cartoesOpts()], it[name] || '');
+    if (type === 'responsavel') return listField(name, label, responsaveis(),
+      it[name] || 'Familiar', 'ou digite outro responsável');
+    if (type === 'forma') return selectField(name, label, FORMAS_PAGAMENTO, it[name] || 'Pix');
+    if (type === 'bool') return selectField(name, label,
+      [{value:'true',label:'Sim'},{value:'false',label:'Não'}],
+      String(it[name] ?? true));
+    if (type === 'mes') return field(name, label, String(it[name] || month).slice(0,7), 'month', 'required');
     if (type.startsWith('select:')) return selectField(name, label, type.slice(7).split(','), it[name]);
-    return field(name, label, it[name] ?? '', type, name==='Nome'||name==='Descricao'||name==='Categoria' ? 'required' : '');
-  }).join(''), async (data) => {
+    return field(name, label, it[name] ?? '', type,
+      name==='Nome'||name==='Descricao'||name==='Padrao' ? 'required' : '');
+  };
+  openModal((item ? 'Editar ' : 'Novo ') + col.replace(/([a-z])([A-Z])/g,'$1 $2'),
+    cardField + spec.map(campoLista).join(''), async (data) => {
     const novo = { ...it, ID: it.ID || uid() };
-    for (const [name,,type] of spec) novo[name] = type === 'money' ? money(amount(data[name])) : (type === 'number' ? amount(data[name]) : data[name]);
+    for (const [name,,type] of spec) {
+      if (type === 'money') novo[name] = money(amount(data[name]));
+      else if (type === 'number') novo[name] = data[name] === '' ? null : amount(data[name]);
+      else if (type === 'bool') novo[name] = data[name] === 'true';
+      else if (['categoria','responsavel'].includes(type)) novo[name] = resolveList(data, name);
+      else novo[name] = data[name];
+    }
+    if (['ComprasCartao','Faturas'].includes(col)) novo.CartaoID = data.CartaoID;
+    if (col === 'Recorrentes' && !novo.CartaoID) delete novo.CartaoID;
     if (col === 'Orcamentos' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Mes||'')))
       throw new Error('Mês inválido: use aaaa-mm (ex.: 2026-12).');
     if (col === 'Faturas' && novo.Competencia && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Competencia)))
@@ -1218,7 +1341,7 @@ function genericForm(col, item){
           (amount(novo[campoDia]) < 1 || amount(novo[campoDia]) > 31))
         throw new Error('Dia deve ser entre 1 e 31.');
     if (col === 'ComprasCartao'){
-      novo.CartaoID = data.CartaoID; novo.DataCompra = novo.Data;
+      novo.DataCompra = novo.Data;
       novo.TotalParcelas = Math.max(1, parseInt(novo.TotalParcelas,10) || 1);
       novo.ParcelaAtual = Math.min(novo.TotalParcelas, Math.max(1, parseInt(novo.ParcelaAtual,10) || 1));
       novo.CompetenciaFatura = novo.CompetenciaFatura || String(novo.Data||'').slice(0,7);
@@ -1298,15 +1421,15 @@ function transferLimiteForm(){
     ${selectField('tipo','Mexer no limite de',[{value:'debito',label:'Débito (conta)'},{value:'credito',label:'Crédito (cartão)'}],'debito')}
     ${selectField('deId','De (origem)',opts,orcs[0].ID)}
     ${selectField('paraId','Para (destino)',opts,orcs[1]?.ID || orcs[0].ID)}
-    ${field('novaCategoria','Ou nova categoria de destino (cria orçamento)','')}
+    ${listField('novaCategoria','Ou destino novo (cria orçamento)',cats('Saída').filter(c=>!orcs.some(o=>normalize(o.Categoria)===normalize(c))),'','ou digite uma categoria nova')}
     <div class="frow">${moneyField('valor','Valor a transferir','')}${field('motivo','Motivo (opcional)','')}</div>
     <div id="transfer-preview" aria-live="polite"></div>`,
   async (data) => {
-    const mesmo = data.deId === data.paraId && !data.novaCategoria.trim();
+    const mesmo = data.deId === data.paraId && !resolveList(data,'novaCategoria').trim();
     const r = transferBudgetLimit(state, { mes:month, tipo:data.tipo,
       paraTipo: mesmo ? (data.tipo === 'debito' ? 'credito' : 'debito') : data.tipo,
-      deId:data.deId, paraId:data.novaCategoria.trim() ? null : data.paraId,
-      novaCategoria:data.novaCategoria.trim(), valor:data.valor, motivo:data.motivo,
+      deId:data.deId, paraId:resolveList(data,'novaCategoria').trim() ? null : data.paraId,
+      novaCategoria:resolveList(data,'novaCategoria').trim(), valor:data.valor, motivo:data.motivo,
       usuario:userEmail || (mode==='demo' ? 'demo' : ''), idGen:uid });
     if (!r.ok) throw new Error(r.erros.join(' '));
     await mutateMany(r.alteracoes, 'Limite transferido: ' + fmt(r.valor) + ' de ' +
@@ -1315,11 +1438,11 @@ function transferLimiteForm(){
   const form = document.getElementById('modal-form');
   const atualizar = () => {
     const data = Object.fromEntries(new FormData(form).entries());
-    const mesmo = data.deId === data.paraId && !String(data.novaCategoria||'').trim();
+    const mesmo = data.deId === data.paraId && !resolveList(data,'novaCategoria').trim();
     const r = previewTransferBudgetLimit(state, { mes:month, tipo:data.tipo,
       paraTipo: mesmo ? (data.tipo === 'debito' ? 'credito' : 'debito') : data.tipo,
-      deId:data.deId, paraId:String(data.novaCategoria||'').trim() ? null : data.paraId,
-      novaCategoria:String(data.novaCategoria||'').trim(), valor:data.valor });
+      deId:data.deId, paraId:resolveList(data,'novaCategoria').trim() ? null : data.paraId,
+      novaCategoria:resolveList(data,'novaCategoria').trim(), valor:data.valor });
     const box = document.getElementById('transfer-preview');
     box.innerHTML = r.ok
       ? `<section class="card"><h3>Antes → depois (${esc(rotuloTipoLimite(r.tipo))}${r.paraTipo!==r.tipo?' → '+esc(rotuloTipoLimite(r.paraTipo)):''})</h3>
@@ -1337,27 +1460,28 @@ function budgetForm(item){
   const fDeb = fontes.find(f => f.TipoFonte === 'Conta'), fCre = fontes.find(f => f.TipoFonte === 'Cartao');
   const catsSel = new Set(item ? safe(()=>budgetCategories(state, item),[]) : []);
   openModal((item ? 'Editar ' : 'Novo ') + 'orçamento', `
-    <div class="frow">${field('Categoria','Categoria principal',o.Categoria||'','text','required')}
-    ${field('Mes','Mês (aaaa-mm)',o.Mes||month,'text','required')}</div>
+    <div class="frow">${listField('Categoria','Categoria principal',cats('Saída'),o.Categoria||'')}
+    ${field('Mes','Mês',String(o.Mes||month).slice(0,7),'month','required')}</div>
     <div class="frow">${moneyField('Limite','Limite total do mês',o.Limite)}
-    ${field('Responsavel','Responsável',o.Responsavel||'Familiar')}</div>
+    ${listField('Responsavel','Responsável',responsaveis(),o.Responsavel||'Familiar','ou digite outro responsável')}</div>
     <label>Categorias do grupo</label>
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-    ${cats().map(c=>`<label style="display:inline-flex;gap:6px;align-items:center;margin:0">
+    ${cats('Saída').map(c=>`<label style="display:inline-flex;gap:6px;align-items:center;margin:0">
       <input type="checkbox" name="cats" value="${esc(c)}" ${catsSel.has(c)?'checked':''} style="width:auto;min-height:auto">${esc(c)}</label>`).join('')}
     </div>
     <h3>Fontes do limite</h3>
-    <div class="frow">${selectField('contaDebito','Conta (débito)',state.Contas.map(c=>({value:c.ID,label:c.Nome})),fDeb?.FonteID || state.Contas[0]?.ID)}
+    <div class="frow">${selectField('contaDebito','Conta (débito)',state.Contas.filter(isAtivo).map(c=>({value:c.ID,label:c.Nome})),fDeb?.FonteID || state.Contas.filter(isAtivo)[0]?.ID)}
     ${moneyField('limiteDebito','Limite débito',fDeb?.Limite ?? '')}</div>
-    <div class="frow">${selectField('cartaoCredito','Cartão (crédito)',state.Cartoes.map(c=>({value:c.ID,label:c.Nome})),fCre?.FonteID || state.Cartoes[0]?.ID)}
+    <div class="frow">${selectField('cartaoCredito','Cartão (crédito)',cartoesOpts(),fCre?.FonteID || cartoesOpts()[0]?.value)}
     ${moneyField('limiteCredito','Limite crédito',fCre?.Limite ?? '')}</div>
     ${fontes.length > 2 ? `<p class="muted">Este orçamento tem ${fontes.length} fontes. As fontes extras são preservadas ao salvar.</p>` : ''}
     <p class="muted">O ideal é débito + crédito somarem o limite total. Crédito só conta compra à vista no orçamento.</p>`,
   async (data) => {
     const form = document.getElementById('modal-form');
     const selecionadas = [...form.querySelectorAll('input[name="cats"]:checked')].map(i => i.value);
-    const novo = { ...o, ID:o.ID || uid(), Categoria:data.Categoria.trim(), Mes:data.Mes,
-      Limite:money(amount(data.Limite)), Responsavel:data.Responsavel };
+    const novo = { ...o, ID:o.ID || uid(), Categoria:resolveList(data,'Categoria').trim(), Mes:data.Mes,
+      Limite:money(amount(data.Limite)), Responsavel:resolveList(data,'Responsavel') || 'Familiar' };
+    if (!novo.Categoria) throw new Error('Selecione ou digite a categoria principal.');
     const alteracoes = [];
     if (item){ state.Orcamentos = state.Orcamentos.map(x => String(x.ID)===String(novo.ID) ? novo : x);
       alteracoes.push({ colecao:'Orcamentos', op:'update', item:novo }); }
@@ -1397,9 +1521,10 @@ function transferContaForm(){
     ${selectField('contaOrigem','De',contas(),contas()[0])}
     ${selectField('contaDestino','Para',contas(),contas()[1])}
     <div class="frow">${moneyField('valor','Valor','')}${field('data','Data',todayISO(),'date','required')}</div>
+    ${listField('responsavel','Responsável',responsaveis(),'Familiar','ou digite outro responsável')}
     ${field('descricao','Descrição (opcional)','')}`,
   async (data) => {
-    const r = addTransfer(state, { ...data, responsavel:'Familiar', idGen:uid });
+    const r = addTransfer(state, { ...data, responsavel:resolveList(data,'responsavel') || 'Familiar', idGen:uid });
     if (!r.ok) throw new Error(r.erros.join(' '));
     await mutateMany(r.alteracoes, 'Transferência feita.');
   });
@@ -1450,16 +1575,17 @@ function faturaDetalhe(faturaId){
 function compraForm(){
   if (!state.Cartoes.length){ toast('Cadastre um cartão primeiro.', true); return; }
   openModal('Nova compra no cartão', `
-    ${selectField('cartaoId','Cartão',state.Cartoes.map(c=>({value:c.ID,label:c.Nome})),state.Cartoes[0].ID)}
+    ${selectField('cartaoId','Cartão',cartoesOpts(),cartoesOpts()[0]?.value)}
     ${field('descricao','Descrição','','text','required')}
-    <div class="frow"><label>Categoria<input name="categoria" list="cats"></label>
+    <div class="frow">${listField('categoria','Categoria',cats('Saída'),'')}
     ${field('dataCompra','Data da compra',todayISO(),'date','required')}</div>
-    ${datalist('cats', cats())}
+    ${listField('responsavel','Responsável',responsaveis(),'Familiar','ou digite outro responsável')}
     <div class="frow">${moneyField('valorTotal','Valor total','')}
     ${field('totalParcelas','Parcelas (1 = à vista)',1,'number','min="1" max="48"')}</div>
     <p class="muted">À vista entra no orçamento do mês da compra; parcelada conta zero no orçamento e gera uma parcela por fatura.</p>`,
   async (data) => {
-    const r = buildCardPurchase(state, { ...data, responsavel:'Familiar', idGen:uid });
+    const r = buildCardPurchase(state, { ...data, categoria:resolveList(data,'categoria'),
+      responsavel:resolveList(data,'responsavel') || 'Familiar', idGen:uid });
     if (!r.ok) throw new Error(r.erros.join(' '));
     await mutateMany(r.alteracoes, 'Compra registrada (' + r.compras.length + ' parcela(s)).');
   });
@@ -1687,20 +1813,20 @@ document.addEventListener('click', async (e) => {
         ${import2Preview.erros.slice(0,10).map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
         ${import2Preview.erros.length > 10 ? `<p class="warn">⚠ …e mais ${import2Preview.erros.length - 10} linha(s) não reconhecida(s).</p>` : ''}
         <p class="muted">Confira e ajuste categoria, conta, forma, responsável e status de cada lançamento antes de confirmar:</p>
-        ${datalist('cats-imp', cats())}
         ${import2Preview.itens.slice(0,200).map((i,idx)=>`<div style="padding:10px 0;border-bottom:1px solid var(--line)">
           <div class="row" style="border:0;padding:0"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
           <div class="s">${fmtDate(i.Data)}${i.motivoRevisao ? ' · ' + esc(i.motivoRevisao) : ''}</div></div>
           <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>
           ${i.duplicado || i.revisar ? '' : `<div class="frow">
-            <label>Categoria<input data-imp-idx="${idx}" data-imp-field="Categoria" list="cats-imp" value="${esc(i.Categoria||'')}"></label>
-            <label>Conta<select data-imp-idx="${idx}" data-imp-field="Conta">${contas().map(c=>`<option ${c===i.Conta?'selected':''}>${esc(c)}</option>`).join('')}</select></label></div>
+            <div><label>Categoria<select data-imp-idx="${idx}" data-imp-field="Categoria">${optionsHTML(cats(i.Tipo==='Entrada'?'Entrada':'Saída'),i.Categoria||'')}</select></label>
+            <label class="muted" style="font-weight:400">ou digite uma nova categoria<input data-imp-idx="${idx}" data-imp-field="Categoria" autocomplete="off" placeholder="deixe vazio para usar a lista"></label></div>
+            <label>Conta<select data-imp-idx="${idx}" data-imp-field="Conta">${optionsHTML(contas(),i.Conta||'')}</select></label></div>
           <div class="frow">
-            <label>Tipo<select data-imp-idx="${idx}" data-imp-field="Tipo">${['Entrada','Saída'].map(t=>`<option ${t===i.Tipo?'selected':''}>${t}</option>`).join('')}</select></label>
-            <label>Forma de pagamento<input data-imp-idx="${idx}" data-imp-field="FormaPagamento" value="${esc(i.FormaPagamento||'')}"></label></div>
+            <label>Tipo<select data-imp-idx="${idx}" data-imp-field="Tipo">${optionsHTML(['Entrada','Saída'],i.Tipo)}</select></label>
+            <label>Forma de pagamento<select data-imp-idx="${idx}" data-imp-field="FormaPagamento">${optionsHTML(FORMAS_PAGAMENTO,i.FormaPagamento||'')}</select></label></div>
           <div class="frow">
-            <label>Responsável<input data-imp-idx="${idx}" data-imp-field="Responsavel" value="${esc(i.Responsavel||'Familiar')}"></label>
-            <label>Status<select data-imp-idx="${idx}" data-imp-field="Status">${['Pago','Recebido','Pendente','Cancelado'].map(t=>`<option ${t===(i.Status||'Pago')?'selected':''}>${t}</option>`).join('')}</select></label></div>`}
+            <label>Responsável<select data-imp-idx="${idx}" data-imp-field="Responsavel">${optionsHTML(responsaveis(),i.Responsavel||'Familiar')}</select></label>
+            <label>Status<select data-imp-idx="${idx}" data-imp-field="Status">${optionsHTML(['Pago','Recebido','Pendente','Cancelado'],i.Status||'Pago')}</select></label></div>`}
           </div>`).join('')}
         ${import2Preview.itens.length > 200 ? '<p class="warn">⚠ Mostrando os 200 primeiros para edição; os demais entram com a categoria sugerida.</p>' : ''}
         ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
@@ -1754,6 +1880,11 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('input', (e) => {
+  if (e.target.dataset && e.target.dataset.impField && e.target.tagName === 'INPUT' && import2Preview){
+    const it = import2Preview.itens[Number(e.target.dataset.impIdx)];
+    if (it && e.target.value.trim()) it[e.target.dataset.impField] = e.target.value.trim();
+    return;
+  }
   if (e.target.id === 'search'){ search = e.target.value; const pos = e.target.selectionStart; render();
     const el = document.getElementById('search'); el?.focus(); el?.setSelectionRange(pos,pos); }
 });
@@ -1765,6 +1896,13 @@ document.addEventListener('change', (e) => {
   }
   if (e.target.id === 'import-texto') importTexto = e.target.value;
   if (e.target.id === 'filter-tipo'){ filterTipo = e.target.value; render(); }
+  if (e.target.id === 'filter-status'){ filterStatus = e.target.value; render(); }
+  if (e.target.id === 'bills-days'){ billsDays = Number(e.target.value) || 30; render(); }
+  if (e.target.id === 'rep-tipo'){ repTipo = e.target.value; render(); }
+  if (e.target.id === 'rep-categoria'){ repCategoria = e.target.value; render(); }
+  if (e.target.id === 'rep-conta'){ repConta = e.target.value; render(); }
+  if (e.target.id === 'rep-cartao'){ repCartao = e.target.value; render(); }
+  if (e.target.id === 'global-month' && /^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value)){ month = e.target.value; render(); }
   if (e.target.id === 'import-file' && e.target.files?.[0]) previewImport(e.target.files[0]);
   if (e.target.id === 'import-csv' && e.target.files?.[0]){
     importArquivoNome = e.target.files[0].name;
