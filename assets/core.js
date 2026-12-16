@@ -1481,3 +1481,72 @@ export function rowToItem(row, col = '') {
   if (row.data_compra && !item.Data) item.Data = row.data_compra;
   return item;
 }
+
+// ---------- filtros de listas (lançamentos e compras no cartão) ----------
+// Funções puras: recebem a lista e os filtros da tela, devolvem lista nova
+// filtrada e ordenada. Valor vazio/inválido = filtro desligado.
+const filtroTexto = v => normalize(v || '');
+const igualFiltro = (valor, filtro) => !filtroTexto(filtro) || normalize(valor || '') === filtroTexto(filtro);
+function faixaValor(valor, min, max) {
+  let lo = min === '' || min == null ? null : amount(min);
+  let hi = max === '' || max == null ? null : amount(max);
+  if (lo != null && !isFinite(lo)) lo = null;
+  if (hi != null && !isFinite(hi)) hi = null;
+  if (lo != null && hi != null && lo > hi) [lo, hi] = [hi, lo];
+  const v = amount(valor);
+  return (lo == null || v >= lo) && (hi == null || v <= hi);
+}
+function ordenarLista(list, ordem, dataDe, valorDe) {
+  const porData = (a, b) => String(dataDe(a) || '').localeCompare(String(dataDe(b) || ''));
+  const porValor = (a, b) => amount(valorDe(a)) - amount(valorDe(b));
+  const porDesc = (a, b) => String(a.Descricao || '').localeCompare(String(b.Descricao || ''), 'pt-BR');
+  const cmp = {
+    'data-asc': porData, 'valor-desc': (a, b) => porValor(b, a) || porData(b, a),
+    'valor-asc': (a, b) => porValor(a, b) || porData(b, a), 'descricao-az': porDesc,
+  }[ordem] || ((a, b) => porData(b, a));
+  return list.sort(cmp);
+}
+
+/** f: {busca,tipo,status,categoria,conta,responsavel,forma,valorMin,valorMax,de,ate,mes,ordem}
+ *  Período (de/ate) tem prioridade sobre o mês global. */
+export function filterLancamentos(list, f = {}) {
+  const q = filtroTexto(f.busca);
+  const temPeriodo = !!(f.de || f.ate);
+  const out = (list || []).filter(l => {
+    const data = String(l.Data || '').slice(0, 10);
+    if (temPeriodo) {
+      if (f.de && data < f.de) return false;
+      if (f.ate && data > f.ate) return false;
+    } else if (f.mes && data.slice(0, 7) !== f.mes) return false;
+    return igualFiltro(l.Tipo, f.tipo) && igualFiltro(l.Status, f.status) &&
+      igualFiltro(l.Categoria, f.categoria) && igualFiltro(l.Conta, f.conta) &&
+      igualFiltro(l.Responsavel, f.responsavel) && igualFiltro(l.FormaPagamento, f.forma) &&
+      faixaValor(l.Valor, f.valorMin, f.valorMax) &&
+      (!q || normalize([l.Descricao, l.Categoria, l.Conta, l.Responsavel, l.FormaPagamento, l.Observacoes].join(' ')).includes(q));
+  });
+  return ordenarLista(out, f.ordem, l => l.Data, l => l.Valor);
+}
+
+/** Valor de referência da compra p/ faixa/ordenação: total (fallback parcela/valor). */
+export function compraValorTotal(x) {
+  const t = amount(x && x.ValorTotal);
+  return t > 0 ? t : amount(x && (x.ValorParcela ?? x.Valor));
+}
+
+/** f: {busca,categoria,cartaoId,responsavel,status,tipo:'avista'|'parcelada',
+ *  competencia,valorMin,valorMax,ordem}; cartoes p/ buscar pelo nome do cartão. */
+export function filterComprasCartao(list, f = {}, cartoes = []) {
+  const q = filtroTexto(f.busca);
+  const nomeCartao = id => (cartoes.find(c => String(c.ID) === String(id)) || {}).Nome || '';
+  const out = (list || []).filter(x => {
+    const parcelada = amount(x.TotalParcelas) > 1;
+    if (f.tipo === 'parcelada' && !parcelada) return false;
+    if (f.tipo === 'avista' && parcelada) return false;
+    if (f.cartaoId && String(x.CartaoID) !== String(f.cartaoId)) return false;
+    if (f.competencia && String(x.CompetenciaFatura || '').slice(0, 7) !== f.competencia) return false;
+    return igualFiltro(x.Categoria, f.categoria) && igualFiltro(x.Responsavel, f.responsavel) &&
+      igualFiltro(x.Status, f.status) && faixaValor(compraValorTotal(x), f.valorMin, f.valorMax) &&
+      (!q || normalize([x.Descricao, x.Estabelecimento, x.Categoria, x.Responsavel, nomeCartao(x.CartaoID)].join(' ')).includes(q));
+  });
+  return ordenarLista(out, f.ordem, x => x.DataCompra || x.Data, compraValorTotal);
+}

@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
@@ -17,7 +17,11 @@ let view = 'dashboard';
 let sidebarOpen = false; let extratoConta = '';
 let extratoDiaAberto = ''; let extratoDiaChave = ''; let extratoDiaTodos = '';
 let month = ymOf(new Date());
-let filterTipo = ''; let filterStatus = ''; let search = '';
+// filtros das listas (lançamentos / compras no cartão); '' = desligado
+const LF_VAZIO = { busca:'', tipo:'', status:'', categoria:'', conta:'', responsavel:'', forma:'', valorMin:'', valorMax:'', de:'', ate:'', ordem:'data-desc' };
+const CF_VAZIO = { busca:'', categoria:'', cartaoId:'', responsavel:'', status:'', tipo:'', competencia:'', valorMin:'', valorMax:'', ordem:'data-desc' };
+let lf = { ...LF_VAZIO }; let cf = { ...CF_VAZIO };
+const filtroAtivo = (f, vazio) => Object.keys(vazio).some(k => String(f[k] ?? '') !== String(vazio[k]));
 let billsDays = 30; let repTipo = 'relatorioMensal'; let repCategoria = ''; let repConta = ''; let repCartao = '';
 let cacheAt = null; let userEmail = '';
 let importPreview = null; let planilhaDados = null; let planilhaBusy = false;
@@ -510,30 +514,49 @@ function budgetRow(b){
   </div>`;
 }
 
+// ---------- filtros das listas ----------
+const ORDENACOES = [['data-desc','Mais recentes'],['data-asc','Mais antigos'],['valor-desc','Maior valor'],['valor-asc','Menor valor'],['descricao-az','Descrição A–Z']]
+  .map(([value,label]) => ({ value, label }));
+const unicos = (vals) => sortPt([...new Set(vals.filter(Boolean))]);
+function filtroSelect(id, grupo, campo, rotulo, opcoes, valor){
+  return `<select id="${id}" data-${grupo}="${campo}" aria-label="Filtrar por ${rotulo}" title="${rotulo}">
+    <option value="">${rotulo}: todos</option>${optionsHTML(opcoes, valor)}</select>`;
+}
+function filtroValor(id, grupo, campo, rotulo, valor){
+  return `<input id="${id}" data-${grupo}="${campo}" inputmode="decimal" placeholder="${rotulo} (R$)"
+    value="${esc(valor)}" aria-label="${rotulo} em reais" title="${rotulo} (R$)">`;
+}
+
 // ---------- Lançamentos ----------
 function vLancamentos(){
-  const q = normalize(search || '');
-  const list = state.Lancamentos.filter(l =>
-    String(l.Data||'').slice(0,7) === month &&
-    (!filterTipo || l.Tipo === filterTipo) &&
-    (!filterStatus || l.Status === filterStatus) &&
-    (!q || normalize([l.Descricao,l.Categoria,l.Conta].join(' ')).includes(q)))
-    .sort((a,b)=>String(b.Data).localeCompare(String(a.Data)));
+  const list = filterLancamentos(state.Lancamentos, { ...lf, mes: month });
   const totE = list.filter(l=>l.Tipo==='Entrada').reduce((a,l)=>a+amount(l.Valor),0);
   const totS = list.filter(l=>l.Tipo==='Saída').reduce((a,l)=>a+amount(l.Valor),0);
+  const periodo = lf.de || lf.ate;
   return `<div class="toolbar">
-      <input class="grow" id="search" type="search" placeholder="Buscar descrição, categoria, conta…" value="${esc(search)}" aria-label="Buscar lançamentos">
-      <select id="filter-tipo" aria-label="Filtrar por tipo" style="width:auto">
-        <option value="">Todos os tipos</option>${optionsHTML(['Entrada','Saída','Transferência'],filterTipo)}</select>
-      <select id="filter-status" aria-label="Filtrar por status" style="width:auto">
-        <option value="">Todos os status</option>${optionsHTML(sortPt([...new Set(state.Lancamentos.map(l=>l.Status).filter(Boolean))]),filterStatus)}</select>
       <button class="btn primary" data-act="new-lanc">+ Novo</button>
       <button class="btn" data-act="new-transfer">⇆ Transferir entre contas</button>
       <button class="btn ghost" data-act="extrato">Extrato da conta</button></div>
-  <section class="card"><div class="row"><span class="muted">${list.length} lançamento(s) em ${fmtMonth(month)}</span>
-    <span class="amt"><span class="pos">${fmt(totE)}</span> · <span class="neg">${fmt(totS)}</span></span></div>
+  <section class="card"><h2>Filtros</h2><div class="filterbar">
+      <input class="grow" id="search" type="search" placeholder="Buscar descrição, categoria, conta…" value="${esc(lf.busca)}" aria-label="Buscar lançamentos">
+      ${filtroSelect('filter-tipo','lf','tipo','Tipo',['Entrada','Saída','Transferência'],lf.tipo)}
+      ${filtroSelect('filter-status','lf','status','Status',unicos(state.Lancamentos.map(l=>l.Status)),lf.status)}
+      ${filtroSelect('filter-categoria','lf','categoria','Categoria',unicos([...cats(), ...state.Lancamentos.map(l=>l.Categoria)]),lf.categoria)}
+      ${filtroSelect('filter-conta','lf','conta','Conta',unicos([...contas(), ...state.Lancamentos.map(l=>l.Conta)]),lf.conta)}
+      ${filtroSelect('filter-responsavel','lf','responsavel','Responsável',unicos([...responsaveis(), ...state.Lancamentos.map(l=>l.Responsavel)]),lf.responsavel)}
+      ${filtroSelect('filter-forma','lf','forma','Forma de pagamento',unicos([...FORMAS_PAGAMENTO, ...state.Lancamentos.map(l=>l.FormaPagamento)]),lf.forma)}
+      ${filtroValor('filter-valor-min','lf','valorMin','Valor mínimo',lf.valorMin)}
+      ${filtroValor('filter-valor-max','lf','valorMax','Valor máximo',lf.valorMax)}
+      <label class="filtro-data">De<input id="filter-de" data-lf="de" type="date" value="${esc(lf.de)}" aria-label="Data inicial do período"></label>
+      <label class="filtro-data">Até<input id="filter-ate" data-lf="ate" type="date" value="${esc(lf.ate)}" aria-label="Data final do período"></label>
+      <select id="filter-ordem" data-lf="ordem" aria-label="Ordenar lançamentos" title="Ordenação">${optionsHTML(ORDENACOES, lf.ordem)}</select>
+      ${filtroAtivo(lf, LF_VAZIO) ? '<button class="btn ghost" data-act="clear-lanc-filters">Limpar filtros</button>' : ''}
+    </div>
+    <p class="muted" style="margin:10px 0 0">${list.length} lançamento(s) ${periodo ? 'no período escolhido' : 'em ' + fmtMonth(month)}${filtroAtivo(lf, LF_VAZIO) ? ' com os filtros' : ''} · entradas <strong class="pos">${fmt(totE)}</strong> · saídas <strong class="neg">${fmt(totS)}</strong> · resultado <strong>${fmt(totE-totS)}</strong></p>
+  </section>
+  <section class="card">
   ${list.length ? list.map(l=>`<div class="row"><div><div class="t">${esc(l.Descricao||'(sem descrição)')}</div>
-      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · ${esc(l.FormaPagamento||'')} · <span class="chip">${esc(l.Status||'')}</span>${l.Vencimento?' · vence '+fmtDate(l.Vencimento):''}</div></div>
+      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · ${esc(l.FormaPagamento||'')}${l.Responsavel?' · '+esc(l.Responsavel):''} · <span class="chip">${esc(l.Status||'')}</span>${l.Vencimento?' · vence '+fmtDate(l.Vencimento):''}</div></div>
     <div class="amt ${l.Tipo==='Entrada'?'pos':l.Tipo==='Saída'?'neg':''}">${l.Tipo==='Saída'?'−':l.Tipo==='Entrada'?'+':''}${fmt(l.Valor)}
       <div>${['Pendente','A pagar','A receber'].includes(l.Status)
         ? `<button class="btn small" data-settle="${esc(l.ID)}">Baixar</button>`
@@ -576,10 +599,32 @@ function vOrcamentos(){
 // ---------- Cartão ----------
 function vCartao(){
   const cards = safe(()=>cardStates(state), state.Cartoes);
+  const comprasFiltradas = filterComprasCartao(state.ComprasCartao, cf, state.Cartoes);
+  const totCompras = comprasFiltradas.reduce((a,x)=>a+compraValorTotal(x),0);
+  const totParcelas = comprasFiltradas.reduce((a,x)=>a+amount(x.ValorParcela ?? x.Valor),0);
+  const nAvista = comprasFiltradas.filter(x=>amount(x.TotalParcelas)<=1).length;
+  const competencias = [...new Set(state.ComprasCartao.map(x=>String(x.CompetenciaFatura||'').slice(0,7)).filter(c=>/^\d{4}-\d{2}$/.test(c)))]
+    .sort().reverse().map(c=>({ value:c, label:fmtMonth(c) }));
+  const filtroBar = `<section class="card"><h2>Filtros das compras</h2><div class="filterbar">
+      <input class="grow" id="compra-search" type="search" placeholder="Buscar compra, loja, categoria…" value="${esc(cf.busca)}" aria-label="Buscar compras no cartão">
+      ${filtroSelect('cf-categoria','cf','categoria','Categoria',unicos([...cats('Saída'), ...state.ComprasCartao.map(x=>x.Categoria)]),cf.categoria)}
+      ${filtroSelect('cf-cartao','cf','cartaoId','Cartão',state.Cartoes.map(c=>({value:c.ID,label:c.Nome||c.ID})),cf.cartaoId)}
+      ${filtroSelect('cf-responsavel','cf','responsavel','Responsável',unicos([...responsaveis(), ...state.ComprasCartao.map(x=>x.Responsavel)]),cf.responsavel)}
+      ${filtroSelect('cf-status','cf','status','Status',unicos(['Aberta','Parcial','Paga','Cancelada', ...state.ComprasCartao.map(x=>x.Status)]),cf.status)}
+      ${filtroSelect('cf-tipo','cf','tipo','À vista ou parcelada',[{value:'avista',label:'À vista'},{value:'parcelada',label:'Parcelada'}],cf.tipo)}
+      ${filtroSelect('cf-competencia','cf','competencia','Competência da fatura',competencias,cf.competencia)}
+      ${filtroValor('cf-valor-min','cf','valorMin','Valor total mínimo',cf.valorMin)}
+      ${filtroValor('cf-valor-max','cf','valorMax','Valor total máximo',cf.valorMax)}
+      <select id="cf-ordem" data-cf="ordem" aria-label="Ordenar compras" title="Ordenação">${optionsHTML(ORDENACOES, cf.ordem)}</select>
+      ${filtroAtivo(cf, CF_VAZIO) ? '<button class="btn ghost" data-act="clear-compra-filters">Limpar filtros</button>' : ''}
+    </div>
+    <p class="muted" style="margin:10px 0 0">${comprasFiltradas.length} compra(s)${filtroAtivo(cf, CF_VAZIO) ? ' com os filtros' : ''} (${nAvista} à vista · ${comprasFiltradas.length-nAvista} parcelada(s)) · total das compras <strong>${fmt(totCompras)}</strong> · soma das parcelas <strong>${fmt(totParcelas)}</strong></p>
+  </section>`;
   return `<div class="toolbar"><button class="btn primary" data-act="new-compra">+ Nova compra no cartão</button>
     <button class="btn" data-act="new-cartao">+ Novo cartão</button></div>
-  ${cards.length ? cards.map(c=>{
-    const compras = state.ComprasCartao.filter(x=>String(x.CartaoID)===String(c.ID)).sort((a,b)=>String(b.Data).localeCompare(String(a.Data)));
+  ${filtroBar}
+  ${cards.length ? cards.filter(c=>!cf.cartaoId || String(c.ID)===String(cf.cartaoId)).map(c=>{
+    const compras = comprasFiltradas.filter(x=>String(x.CartaoID)===String(c.ID));
     const faturas = state.Faturas.filter(f=>String(f.CartaoID)===String(c.ID)).sort((a,b)=>String(b.Competencia).localeCompare(String(a.Competencia)));
     const limite = amount(c.LimiteTotal ?? c.Limite); const pct = limite ? amount(c.Utilizado)/limite*100 : 0;
     return `<section class="card"><h2>${esc(c.Nome||'Cartão')} ${c.Emissor?'<span class="muted">· '+esc(c.Emissor)+'</span>':''}</h2>
@@ -602,9 +647,9 @@ function vCartao(){
       </div></div></div>`).join('') : '<p class="empty">Nenhuma fatura.</p>'}
     <h3 style="margin-top:16px">Compras</h3>
     ${compras.length ? compras.map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div>
-      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} (fora do orçamento)` : 'à vista (entra no orçamento)'} · ${esc(x.Status||'')}</div></div>
+      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')}${x.Estabelecimento?' · '+esc(x.Estabelecimento):''} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} de ${fmt(compraValorTotal(x))} (fora do orçamento)` : 'à vista (entra no orçamento)'}${x.CompetenciaFatura?' · fatura '+fmtMonth(String(x.CompetenciaFatura).slice(0,7)):''}${x.Responsavel?' · '+esc(x.Responsavel):''} · ${esc(x.Status||'')}</div></div>
       <div class="amt">${fmt(x.ValorParcela ?? x.Valor)}<div><button class="btn small ghost" data-edit="ComprasCartao:${esc(x.ID)}">Editar</button>
-      <button class="btn small ghost" data-del="ComprasCartao:${esc(x.ID)}">Excluir</button></div></div></div>`).join('') : '<p class="empty">Nenhuma compra.</p>'}
+      <button class="btn small ghost" data-del="ComprasCartao:${esc(x.ID)}">Excluir</button></div></div></div>`).join('') : `<p class="empty">${filtroAtivo(cf, CF_VAZIO) ? 'Nenhuma compra neste cartão com esses filtros.' : 'Nenhuma compra.'}</p>`}
     </section>`;}).join('') : '<section class="card"><p class="empty">Nenhum cartão cadastrado.</p></section>'}`;
 }
 
@@ -1861,6 +1906,8 @@ document.addEventListener('click', async (e) => {
       render(); toast('Erro ao importar: ' + (err.message || err), true);
     }
   }
+  if (act === 'clear-lanc-filters'){ lf = { ...LF_VAZIO }; render(); }
+  if (act === 'clear-compra-filters'){ cf = { ...CF_VAZIO }; render(); }
   if (act === 'export-csv') await baixarArquivo('lancamentos-' + month + '.csv', lancamentosCsv(state, month));
   if (act === 'snapshot-patrimonio'){
     const r = patrimonioSnapshot(state, month, uid);
@@ -1878,7 +1925,8 @@ document.addEventListener('click', async (e) => {
     lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache);
     mode=''; state=emptyState(); userEmail=''; view='dashboard'; sidebarOpen=false;
     import2Preview=null; import2Out=''; importTexto=''; importArquivoNome=''; importContaPadrao='';
-    planilhaDados=null; importPreview=null; recOut=''; extratoConta=''; syncStatus=null; render();
+    planilhaDados=null; importPreview=null; recOut=''; extratoConta=''; syncStatus=null;
+    lf={ ...LF_VAZIO }; cf={ ...CF_VAZIO }; render();
   }
 });
 document.addEventListener('input', (e) => {
@@ -1887,8 +1935,10 @@ document.addEventListener('input', (e) => {
     if (it && e.target.value.trim()) it[e.target.dataset.impField] = e.target.value.trim();
     return;
   }
-  if (e.target.id === 'search'){ search = e.target.value; const pos = e.target.selectionStart; render();
-    const el = document.getElementById('search'); el?.focus(); el?.setSelectionRange(pos,pos); }
+  if (e.target.id === 'search' || e.target.id === 'compra-search'){
+    const alvo = e.target.id === 'search' ? lf : cf; alvo.busca = e.target.value;
+    const pos = e.target.selectionStart; render();
+    const el = document.getElementById(e.target.id); el?.focus(); el?.setSelectionRange(pos,pos); }
 });
 document.addEventListener('change', (e) => {
   if (e.target.dataset && e.target.dataset.impField && import2Preview){
@@ -1897,8 +1947,8 @@ document.addEventListener('change', (e) => {
     return;
   }
   if (e.target.id === 'import-texto') importTexto = e.target.value;
-  if (e.target.id === 'filter-tipo'){ filterTipo = e.target.value; render(); }
-  if (e.target.id === 'filter-status'){ filterStatus = e.target.value; render(); }
+  if (e.target.dataset && e.target.dataset.lf){ lf[e.target.dataset.lf] = e.target.value; render(); }
+  if (e.target.dataset && e.target.dataset.cf){ cf[e.target.dataset.cf] = e.target.value; render(); }
   if (e.target.id === 'bills-days'){ billsDays = Number(e.target.value) || 30; render(); }
   if (e.target.id === 'rep-tipo'){ repTipo = e.target.value; render(); }
   if (e.target.id === 'rep-categoria'){ repCategoria = e.target.value; render(); }

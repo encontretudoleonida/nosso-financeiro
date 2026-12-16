@@ -109,6 +109,14 @@ label input,label select,label textarea{margin-top:6px;font-weight:normal}
 @media(max-width:520px){.frow{grid-template-columns:1fr}}
 .toolbar{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 14px;align-items:center}
 .toolbar .grow{flex:1;min-width:160px}
+/* barra de filtros das listas: selects reais, quebra no celular sem estourar */
+.filterbar{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+.filterbar .grow{flex:1 1 200px}
+.filterbar select,.filterbar input{width:auto;flex:1 1 150px;min-width:0;min-height:44px}
+.filterbar .filtro-data{flex:1 1 140px;margin:0}
+.filterbar .btn{min-height:44px}
+@media(max-width:520px){.filterbar select,.filterbar input,.filterbar .filtro-data{flex-basis:calc(50% - 5px)}
+  .filterbar .grow{flex-basis:100%}}
 table{width:100%;border-collapse:collapse;min-width:0}
 th{background:#f8f9fc;text-align:left;padding:12px;font-size:10px;color:#77849a}
 td{padding:12px;border-bottom:1px solid #eee;font-size:12px}
