@@ -503,6 +503,8 @@ function budgetRow(b){
       ${grupo('Conta', '🏦 Saldo (débito)')}
       ${grupo('Cartao', '💳 Crédito')}
     </div>
+    ${b.FontesDivergemDoTotal
+      ? `<div class="s" style="margin-top:6px">⚠ saldo + crédito somam ${fmt(b.SomaFontes)}, diferente do limite total ${fmt(b.Limite)} — transferência antiga mexeu só no total. Ajuste em Editar orçamento.</div>` : ''}
     ${amount(b.SemFonte?.Utilizado) || amount(b.SemFonte?.Pendente)
       ? `<div class="s" style="margin-top:6px">⚠ gasto sem fonte vinculada: ${fmt(amount(b.SemFonte.Utilizado) + amount(b.SemFonte.Pendente))} (conta no total, fora dos limites individuais)</div>` : ''}
   </div>`;

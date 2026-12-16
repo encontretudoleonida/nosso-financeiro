@@ -206,7 +206,16 @@ export function budgetSummary(state, ym) {
     purchases.forEach(p => {
       if (isCancelled(p.Status) || !catSet.has(normalize(p.Categoria))) return;
       const comp = String(p.CompetenciaFatura || '').slice(0, 7);
-      if (comp && comp > ym) comprometidoFuturo += Math.abs(amount(p.ValorParcela) || 0);
+      if (!comp || comp <= ym) return;
+      // Compra à vista já contou no Utilizado do mês da compra (regra do
+      // Bryan): a parcela na fatura do mês seguinte NÃO é compromisso
+      // futuro de novo — senão o mesmo gasto aparece 2x na tela
+      // (usado + comprometido futuro). Só parcelada (zero no orçamento)
+      // e à vista de mês futuro entram aqui.
+      const totalParcelas = parseInt(p.TotalParcelas || 1, 10) || 1;
+      const mesCompra = String(p.DataCompra || p.Data || '').slice(0, 7) || comp;
+      if (totalParcelas === 1 && mesCompra <= ym) return;
+      comprometidoFuturo += Math.abs(amount(p.ValorParcela) || 0);
     });
 
     sources.forEach(a => {
