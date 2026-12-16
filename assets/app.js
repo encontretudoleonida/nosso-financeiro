@@ -31,7 +31,8 @@ const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
 const lsDel=k=>{try{localStorage.removeItem(k)}catch(e){}};
 let mode = lsGet(LS.mode) || ''; // 'demo' | 'supabase'
 let state = emptyState();
-let view = 'inicio';
+let view = 'dashboard';
+let sidebarOpen = false; let extratoConta = '';
 let month = ymOf(new Date());
 let filterTipo = ''; let search = '';
 let cacheAt = null; let userEmail = '';
@@ -248,7 +249,28 @@ function baixarArquivo(nome, texto){
 }
 
 // ---------- render ----------
-const NAV = [['inicio','⌂','Início'],['lancamentos','⇅','Lançamentos'],['orcamentos','◔','Orçamentos'],['cartao','▭','Cartão'],['planejamento','◎','Planejar'],['mais','☰','Mais']];
+// Menus e telas na mesma ordem/nomes da v2 (pedido do Bryan: layout antigo).
+const NAV_GROUPS = [
+  ['ANÁLISE', [['dashboard','▦ Dashboard'],['contasapagar','◷ Contas a pagar'],['relatorios','▤ Relatórios']]],
+  ['FINANCEIRO', [['extratos','▤ Extratos'],['importacoes','⇧ Importações'],['lancamentos','⇄ Lançamentos'],
+    ['orcamentos','◎ Orçamentos'],['transferencias','⇆ Transferências'],['cartoes','▣ Cartões de crédito'],
+    ['recorrentes','↻ Recorrentes'],['metas','◎ Metas']]],
+  ['ADMINISTRATIVO', [['contas','▣ Contas'],['categorias','▧ Categorias'],
+    ['regras','⚙ Regras de categoria'],['admin','🛡 Administração']]]
+];
+const TITLES = { dashboard:'Dashboard financeiro', extratos:'Extratos por conta', importacoes:'Importações de extratos',
+  lancamentos:'Lançamentos', contas:'Contas e saldos', categorias:'Categorias', orcamentos:'Orçamentos',
+  transferencias:'Transferências', cartoes:'Cartões de crédito', contasapagar:'Contas a pagar',
+  recorrentes:'Recorrentes', metas:'Metas', relatorios:'Relatórios', regras:'Regras de categoria', admin:'Administração' };
+const SUBTITLES = { dashboard:'Acompanhe a saúde financeira da família.',
+  extratos:'Consulte o saldo e as movimentações de cada conta, organizadas por dia.',
+  importacoes:'Importe arquivos bancários e confira os dados antes de gravar.',
+  lancamentos:'Entradas e saídas.', contas:'Contas bancárias e carteiras.', categorias:'Organize suas categorias.',
+  orcamentos:'Limites mensais por categoria, divididos entre débito e crédito.',
+  transferencias:'Movimentações entre contas.', cartoes:'Cartões, faturas e compras.',
+  contasapagar:'O que pagar primeiro com o saldo disponível.', recorrentes:'Despesas e receitas que se repetem.',
+  metas:'Objetivos de poupança e quitação de dívidas.', relatorios:'Consolidados, evolução e exportação.',
+  regras:'Categorias automáticas na importação.', admin:'Diagnóstico, espelho na planilha e configuração.' };
 function bar(pct, over){ const p = Math.min(100, Math.max(0, amount(pct))); return `<div class="bar ${over||pct>100?'over':pct>=80?'mid':''}" role="progressbar" aria-valuenow="${Math.round(p)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`; }
 function monthBar(){
   return `<div class="toolbar" role="group" aria-label="Mês">
@@ -260,27 +282,59 @@ function monthBar(){
 }
 function render(){
   if (!mode) return renderGate();
-  const views = { inicio:vInicio, lancamentos:vLancamentos, orcamentos:vOrcamentos, cartao:vCartao, planejamento:vPlanejamento, mais:vMais };
-  $app.innerHTML = `<div class="wrap">
-    <header class="top"><div class="brand">Nosso Financeiro<small>${mode==='demo' ? 'ambiente de demonstração' : esc(userEmail || 'conectado')}</small></div>
-    ${mode==='demo' ? '<span class="badge">MODO DEMO — dados fictícios</span>' : '<span class="badge live">SUPABASE</span>'}</header>
-    ${monthBar()}${(views[view]||vInicio)()}</div>
-    <nav class="bottom" aria-label="Navegação principal">${NAV.map(([id,ic,label]) =>
-      `<button data-nav="${id}" ${view===id?'aria-current="page"':''}><span class="ic" aria-hidden="true">${ic}</span>${label}</button>`).join('')}</nav>`;
+  const views = { dashboard:vInicio, contasapagar:vContasPagar, relatorios:vRelatorios,
+    extratos:vExtratos, importacoes:vImportacoes, lancamentos:vLancamentos, orcamentos:vOrcamentos,
+    transferencias:vTransferencias, cartoes:vCartao, recorrentes:vRecorrentes, metas:vMetas,
+    contas:vContas, categorias:vCategorias, regras:vRegras, admin:vAdmin };
+  if (!views[view]) view = 'dashboard';
+  $app.innerHTML = `
+  <header class="topbar">
+    <button class="hamburger" data-act="toggle-menu" aria-label="Abrir menu">☰</button>
+    <div class="brand">NOSSO FINANCEIRO<small>GESTÃO FINANCEIRA FAMILIAR</small></div>
+    <div class="spacer"></div>
+    <span class="top-note">${mode==='demo' ? 'MODO DEMO — dados fictícios' : esc(userEmail || 'conectado')}</span>
+    ${mode==='supabase' ? '<button class="btn" data-act="refresh" aria-label="Atualizar">↻</button>' : ''}
+    <button class="btn" data-act="logout">Sair</button>
+  </header>
+  <div class="layout">
+    <aside class="sidebar ${sidebarOpen?'open':''}">
+      <button class="sidebar-close" data-act="toggle-menu" aria-label="Fechar menu">✕</button>
+      ${NAV_GROUPS.map(([cap,items]) => `<div class="nav-caption">${cap}</div>` +
+        items.map(([id,label]) => `<button class="nav-btn ${view===id?'active':''}" data-nav="${id}">${label}</button>`).join('')).join('')}
+    </aside>
+    <div class="sidebar-overlay ${sidebarOpen?'show':''}" data-act="toggle-menu"></div>
+    <main class="main">
+      <div class="page-head">
+        <div><h1 class="page-title">${TITLES[view]}</h1>
+        <div class="page-subtitle">${SUBTITLES[view]}</div></div>
+        <button class="btn btn-primary" data-act="new-lanc">＋ Novo lançamento</button>
+      </div>
+      ${monthBar()}${views[view]()}
+    </main>
+  </div>`;
 }
 function renderGate(){
   const cfg = getConfig(); const ses = getSession();
-  $app.innerHTML = `<main class="login"><div class="brand" style="font-size:1.8rem;margin-bottom:6px">Nosso Financeiro</div>
-  <p class="muted">Controle financeiro da família. Seus dados nunca ficam públicos: o acesso real é protegido por login e RLS no Supabase.</p>
-  <section class="card"><h2>Entrar</h2>
-  ${cfg ? `<form id="login-form"><label>E-mail<input name="email" type="email" autocomplete="username" required value="${esc(ses?.email||'')}"></label>
-    <label>Senha<input name="password" type="password" autocomplete="current-password" required></label>
-    <button class="btn primary" style="width:100%">Entrar com Supabase</button></form>`
-    : '<p class="muted">Supabase ainda não configurado neste aparelho.</p>'}
-  <div style="display:grid;gap:10px;margin-top:14px">
-    <button class="btn" data-act="enter-demo">Usar MODO DEMO (dados fictícios)</button>
-    <button class="btn ghost" data-act="open-config">Configurar Supabase</button>
-  </div></section></main>`;
+  $app.innerHTML = `
+  <header class="topbar">
+    <div class="brand">NOSSO FINANCEIRO<small>GESTÃO FINANCEIRA FAMILIAR</small></div>
+  </header>
+  <section id="login">
+    <h1>Bem-vindo!</h1>
+    <p>Entre com seu e-mail e senha para acessar o Nosso Financeiro.</p>
+    ${cfg ? `<form id="login-form">
+      <div class="auth-field"><label>E-mail</label>
+        <input name="email" type="email" autocomplete="username" required value="${esc(ses?.email||'')}"></div>
+      <div class="auth-field"><label>Senha</label>
+        <input name="password" type="password" autocomplete="current-password" required placeholder="Sua senha"></div>
+      <button class="btn btn-primary" style="width:100%;margin-top:17px">ENTRAR</button></form>`
+      : '<p>Supabase ainda não configurado neste aparelho.</p>'}
+    <div class="auth-actions">
+      <button class="btn" data-act="enter-demo">Modo demo</button>
+      <button class="btn" data-act="open-config">Configurar</button>
+    </div>
+    <div id="authStatus">Administrador: BRYAN</div>
+  </section>`;
   document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault(); const f = new FormData(e.target);
     try { await sbLogin(f.get('email'), f.get('password')); mode='supabase'; lsSet(LS.mode, mode);
@@ -298,25 +352,48 @@ function vInicio(){
   const alerts = safe(()=>budgetAlerts(state, month, todayISO()), []);
   const plan = safe(()=>paymentPlan(state, todayISO(), 30), []).slice(0,6);
   const fc = safe(()=>forecastMonths(state, todayISO(), 3), []);
+  const recentes = state.Lancamentos.slice().sort((a,b)=>String(b.Data).localeCompare(String(a.Data))).slice(0,8);
+  const maxES = Math.max(amount(s.entradas), amount(s.saidas), 1);
   return `${syncBanner()}
-  <section class="card hero"><span class="muted">Saldo total das contas</span><div class="big">${fmt(saldo)}</div>
-    <div class="grid grid3">
-      <div class="stat"><div class="l">Entradas no mês</div><div class="v pos">${fmt(s.entradas)}</div></div>
-      <div class="stat"><div class="l">Saídas no mês</div><div class="v neg">${fmt(s.saidas)}</div></div>
-      <div class="stat"><div class="l">Resultado</div><div class="v ${amount(s.resultado)>=0?'pos':'neg'}">${fmt(s.resultado)}</div></div>
-      <div class="stat"><div class="l">Disponibilidade</div><div class="v">${fmt(s.disponibilidade ?? saldo)}</div></div>
-      <div class="stat"><div class="l">A pagar</div><div class="v warn">${fmt(s.aPagar)}</div></div>
-      <div class="stat"><div class="l">A receber</div><div class="v">${fmt(s.aReceber)}</div></div>
-    </div></section>
-  ${alerts.map(a=>`<div class="alert ${esc(a.nivel)}"><strong>${esc(a.titulo)}</strong><div class="muted">${esc(a.detalhe)}</div></div>`).join('')}
-  <section class="card"><h2>Orçamentos do mês</h2>
+  <div class="metrics">
+    <div class="metric-card blue"><div class="metric-top">Saldo total das contas</div><div class="metric-value">${fmt(saldo)}</div></div>
+    <div class="metric-card green"><div class="metric-top">Entradas no mês</div><div class="metric-value pos">${fmt(s.entradas)}</div></div>
+    <div class="metric-card red"><div class="metric-top">Saídas no mês</div><div class="metric-value neg">${fmt(s.saidas)}</div></div>
+    <div class="metric-card amber"><div class="metric-top">Resultado do mês</div><div class="metric-value ${amount(s.resultado)>=0?'pos':'neg'}">${fmt(s.resultado)}</div></div>
+    <div class="metric-card blue"><div class="metric-top">Disponibilidade</div><div class="metric-value">${fmt(s.disponibilidade ?? saldo)}</div></div>
+    <div class="metric-card amber"><div class="metric-top">A pagar</div><div class="metric-value warn">${fmt(s.aPagar)}</div></div>
+    <div class="metric-card green"><div class="metric-top">A receber</div><div class="metric-value">${fmt(s.aReceber)}</div></div>
+  </div>
+  <section class="card"><h2>Assistente financeiro</h2>
+  ${alerts.length ? alerts.map(a=>`<div class="alert ${esc(a.nivel)}"><strong>${esc(a.titulo)}</strong><div class="muted">${esc(a.detalhe)}</div></div>`).join('')
+    : '<p class="muted">Nenhum alerta de orçamento neste mês.</p>'}</section>
+  <div class="content-grid">
+    <section class="card"><h2>Entradas x Saídas</h2>
+      <div class="chart-area">
+        <div class="chart-bar in" style="height:${Math.max(4, amount(s.entradas)/maxES*100)}%"></div>
+        <div class="chart-bar out" style="height:${Math.max(4, amount(s.saidas)/maxES*100)}%"></div>
+      </div>
+      <div class="chart-labels"><span>Entradas<br><strong class="pos">${fmt(s.entradas)}</strong></span>
+      <span>Saídas<br><strong class="neg">${fmt(s.saidas)}</strong></span></div>
+    </section>
+    <section class="card"><h2>Contas a pagar e receber</h2>
+      ${plan.length ? plan.map(p=>`<div class="row"><div><div class="t">${esc(p.descricao)}</div><div class="s">${fmtDate(p.vencimento)} · ${esc(p.origem||'')} ${p.atrasado?'<span class="neg">· atrasado</span>':''}</div></div><div class="amt">${fmt(p.valor)}</div></div>`).join('')
+        : '<p class="empty">Nada vencendo nos próximos 30 dias.</p>'}
+      <div style="margin-top:12px"><button class="btn" data-nav="contasapagar">Planejar e pagar contas →</button></div>
+    </section>
+  </div>
+  <section class="card"><h2>Orçamentos do mês — quanto ainda posso gastar</h2>
     ${budgets.length ? budgets.map(b=>budgetRow(b)).join('') : '<p class="empty">Nenhum orçamento neste mês.</p>'}
     <button class="btn small" data-nav="orcamentos">Ver orçamentos</button></section>
-  <section class="card"><h2>Próximos vencimentos (30 dias)</h2>
-    ${plan.length ? plan.map(p=>`<div class="row"><div><div class="t">${esc(p.descricao)}</div><div class="s">${fmtDate(p.vencimento)} · ${esc(p.origem||'')} ${p.atrasado?'<span class="neg">· atrasado</span>':''}</div></div><div class="amt">${fmt(p.valor)}</div></div>`).join('') : '<p class="empty">Nada vencendo nos próximos 30 dias.</p>'}</section>
   <section class="card"><h2>Previsão — próximos 3 meses</h2>
     ${fc.length ? fc.map(m=>`<div class="row"><div><div class="t">${fmtMonth(m.mes)}</div><div class="s">entradas ${fmt(m.entradasPrevistas)} · saídas ${fmt(m.saidasPrevistas)} · faturas ${fmt(m.faturas)}</div></div><div class="amt ${amount(m.saldoProjetado)>=0?'pos':'neg'}">${fmt(m.saldoProjetado)}</div></div>`).join('') : '<p class="empty">Sem previsão disponível.</p>'}
-    <button class="btn small" data-nav="planejamento">Ver planejamento</button></section>`;
+    <button class="btn small" data-nav="contasapagar">Ver previsão completa</button></section>
+  <section class="card"><h2>Últimos lançamentos</h2>
+    ${recentes.length ? recentes.map(l=>`<div class="row"><div><div class="t">${esc(l.Descricao||'(sem descrição)')}</div>
+      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · <span class="chip">${esc(l.Status||'')}</span></div></div>
+      <div class="amt ${l.Tipo==='Entrada'?'pos':l.Tipo==='Saída'?'neg':''}">${l.Tipo==='Saída'?'−':l.Tipo==='Entrada'?'+':''}${fmt(l.Valor)}</div></div>`).join('')
+      : '<p class="empty">Nenhum lançamento ainda.</p>'}
+    <button class="btn small" data-nav="lancamentos">Ver todos</button></section>`;
 }
 function budgetRow(b){
   const pct = amount(b.Percentual);
@@ -424,8 +501,8 @@ function vCartao(){
     </section>`;}).join('') : '<section class="card"><p class="empty">Nenhum cartão cadastrado.</p></section>'}`;
 }
 
-// ---------- Planejamento ----------
-function vPlanejamento(){
+// ---------- Contas a pagar (planejamento da v3) ----------
+function vContasPagar(){
   const fc = safe(()=>forecastMonths(state, todayISO(), 6), []);
   const plan = safe(()=>paymentPlan(state, todayISO(), 60), []);
   return `<section class="card"><h2>Previsão dos próximos meses</h2>
@@ -439,10 +516,10 @@ function vPlanejamento(){
   ${plan.length ? plan.map((p,i)=>`<div class="row"><div><div class="t">${i+1}. ${esc(p.descricao)}</div>
     <div class="s">vence ${fmtDate(p.vencimento)} · ${esc(p.origem||'')} ${p.atrasado?'<span class="neg">· atrasado</span>':''} · saldo após: ${fmt(p.saldoApos)}</div></div>
     <div class="amt">${fmt(p.valor)}${p.origem==='lancamento' ? `<div><button class="btn small" data-settle="${esc(p.id)}">Baixar</button></div>`
-      : p.origem==='fatura' ? `<div><button class="btn small" data-pay-fatura="${esc(p.id)}">Pagar fatura</button></div>` : ''}</div></div>`).join('') : '<p class="empty">Nada a pagar nos próximos 60 dias.</p>'}</section>
-  <section class="card"><h2>Insights</h2>
-  ${safe(()=>insights(state, month, todayISO()),[]).map(t=>`<p class="muted">• ${esc(t)}</p>`).join('') || '<p class="empty">Sem insights.</p>'}</section>
-  <section class="card"><h2>Metas</h2>
+      : p.origem==='fatura' ? `<div><button class="btn small" data-pay-fatura="${esc(p.id)}">Pagar fatura</button></div>` : ''}</div></div>`).join('') : '<p class="empty">Nada a pagar nos próximos 60 dias.</p>'}</section>`;
+}
+function vMetas(){
+  return `<section class="card"><h2>Minhas metas</h2>
   ${state.Metas.length ? state.Metas.map(m=>{
     const g = safe(()=>goalProgress(m, state), {});
     const pct = amount(g.percentual);
@@ -457,11 +534,10 @@ function vPlanejamento(){
   <div class="toolbar" style="margin-top:12px"><button class="btn primary" data-act="new-meta">+ Nova meta</button></div></section>`;
 }
 
-// ---------- Mais ----------
-function vMais(){
+// ---------- telas na estrutura de menus da v2 ----------
+// (conteúdo/funções da v3, só reorganizados nas telas que o Bryan conhece)
+function vContas(){
   const balances = safe(()=>accountBalances(state), []);
-  const ms = safe(()=>monthlySummary(state, month), {});
-  const cfg = getConfig();
   return `<section class="card"><h2>Contas</h2>
   ${balances.length ? balances.map(c=>`<div class="row"><div><div class="t">${esc(c.Nome)}</div>
     <div class="s">${esc(c.Tipo||'')} · ${esc(c.Responsavel||'')} · saldo inicial ${fmt(c.SaldoInicial)}</div></div>
@@ -469,8 +545,10 @@ function vMais(){
     <div><button class="btn small ghost" data-edit="Contas:${esc(c.ID)}">Editar</button>
     <button class="btn small ghost" data-del="Contas:${esc(c.ID)}">Excluir</button></div></div></div>`).join('')
     : '<p class="empty">Nenhuma conta.</p>'}
-  <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-conta">+ Nova conta</button></div></section>
-  <section class="card"><h2>Recorrentes</h2>
+  <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-conta">+ Nova conta</button></div></section>`;
+}
+function vRecorrentes(){
+  return `<section class="card"><h2>Recorrentes</h2>
   ${state.Recorrentes.length ? state.Recorrentes.map(r=>`<div class="row"><div><div class="t">${esc(r.Descricao||'Recorrente')}</div>
     <div class="s">${esc(r.Tipo||'')} · ${esc(r.Categoria||'—')} · ${esc(r.Frequencia||'Mensal')} · dia ${esc(r.DiaVencimento||'—')}</div></div>
     <div class="amt">${fmt(r.Valor)}<div><button class="btn small ghost" data-edit="Recorrentes:${esc(r.ID)}">Editar</button>
@@ -479,15 +557,19 @@ function vMais(){
   <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-recorrente">+ Novo recorrente</button>
   <button class="btn ghost" data-act="gerar-recorrentes">Gerar próximos 60 dias</button>
   <button class="btn ghost" data-act="detectar-recorrentes">Detectar recorrentes</button></div>
-  <div id="rec-out">${recOut || ''}</div></section>
-  <section class="card"><h2>Categorias</h2>
+  <div id="rec-out">${recOut || ''}</div></section>`;
+}
+function vCategorias(){
+  return `<section class="card"><h2>Categorias</h2>
   ${state.Categorias.length ? state.Categorias.map(c=>`<div class="row"><div><div class="t">${esc(c.Nome)}</div>
     <div class="s">${esc(c.Tipo||'')}</div></div><div>
     <button class="btn small ghost" data-edit="Categorias:${esc(c.ID)}">Editar</button>
     <button class="btn small ghost" data-del="Categorias:${esc(c.ID)}">Excluir</button></div></div>`).join('')
     : '<p class="empty">Nenhuma categoria.</p>'}
-  <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-categoria">+ Nova categoria</button></div></section>
-  <section class="card"><h2>Regras de categoria</h2>
+  <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-categoria">+ Nova categoria</button></div></section>`;
+}
+function vRegras(){
+  return `<section class="card"><h2>Regras de categoria</h2>
   <p class="muted">Se a descrição contém o padrão, a categoria é aplicada (na importação, na sugestão e ao aplicar regras).</p>
   ${(state.RegrasCategoria||[]).length ? state.RegrasCategoria.map(r=>`<div class="row"><div><div class="t">“${esc(r.Padrao)}” → ${esc(r.Categoria)}</div></div><div>
     <button class="btn small ghost" data-edit="RegrasCategoria:${esc(r.ID)}">Editar</button>
@@ -495,12 +577,31 @@ function vMais(){
     : '<p class="empty">Nenhuma regra.</p>'}
   <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="new-regra">+ Nova regra</button>
   <button class="btn ghost" data-act="aplicar-regras">Aplicar regras aos lançamentos</button></div></section>
+  `;
+}
+function vRelatorios(){
+  const ms = safe(()=>monthlySummary(state, month), {});
+  return `<section class="card"><h2>Insights</h2>
+  ${safe(()=>insights(state, month, todayISO()),[]).map(t=>`<p class="muted">• ${esc(t)}</p>`).join('') || '<p class="empty">Sem insights.</p>'}</section>
   <section class="card"><h2>Resumo de ${fmtMonth(month)}</h2>
     <p>${esc(ms.texto || 'Sem resumo para este mês.')}</p>
     ${ms.maiorCategoria ? `<p class="muted">Maior categoria: <strong>${esc(ms.maiorCategoria)}</strong> (${fmt(ms.maiorValor)})</p>` : ''}
     ${ms.comparacaoAnterior ? `<p class="muted">Comparação: ${esc(ms.comparacaoAnterior.categoria)} ${fmt(ms.comparacaoAnterior.atual)} agora vs ${fmt(ms.comparacaoAnterior.anterior)} no mês anterior (${amount(ms.comparacaoAnterior.variacaoPct).toFixed(1)}%).</p>` : ''}
   </section>
-  <section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
+  <section class="card"><h2>Relatório de ${fmtMonth(month)}</h2>
+    ${(()=>{ const r = safe(()=>reportData(state, month), {}); return `<div class="grid grid3">
+      <div class="stat"><div class="l">Entradas</div><div class="v pos">${fmt(r.entradas)}</div></div>
+      <div class="stat"><div class="l">Saídas</div><div class="v neg">${fmt(r.saidas)}</div></div>
+      <div class="stat"><div class="l">Resultado</div><div class="v">${fmt(r.resultado)}</div></div></div>`; })()}
+    <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="export-csv">Exportar lançamentos do mês (CSV)</button></div></section><section class="card"><h2>Patrimônio</h2>
+    ${(state.PatrimonioHistorico||[]).length ? state.PatrimonioHistorico.slice()
+      .sort((a,b)=>String(b.Mes).localeCompare(String(a.Mes))).map(pp=>
+      `<div class="row"><span>${fmtMonth(pp.Mes)}</span><span class="amt">${fmt(pp.SaldoTotal)}</span></div>`).join('')
+      : '<p class="empty">Nenhum registro ainda.</p>'}
+    <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="snapshot-patrimonio">Registrar patrimônio do mês</button></div></section>`;
+}
+function vImportacoes(){
+  return `<section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
     <p class="muted">CSV genérico/PicPay (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
     Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
     PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
@@ -508,24 +609,7 @@ function vMais(){
     <label>Arquivo CSV<input type="file" id="import-csv" accept=".csv,text/csv,text/plain"></label>
     <label>Ou cole as linhas<textarea id="import-texto" rows="4" placeholder="15/12/2026 Mercado -250,50"></textarea></label>
     <div class="toolbar"><button class="btn" data-act="preview-import">Ver prévia</button></div>
-    <div id="import2-out">${import2Out || ''}</div></section>
-  <section class="card"><h2>Relatório de ${fmtMonth(month)}</h2>
-    ${(()=>{ const r = safe(()=>reportData(state, month), {}); return `<div class="grid grid3">
-      <div class="stat"><div class="l">Entradas</div><div class="v pos">${fmt(r.entradas)}</div></div>
-      <div class="stat"><div class="l">Saídas</div><div class="v neg">${fmt(r.saidas)}</div></div>
-      <div class="stat"><div class="l">Resultado</div><div class="v">${fmt(r.resultado)}</div></div></div>`; })()}
-    <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="export-csv">Exportar lançamentos do mês (CSV)</button></div></section>
-  <section class="card"><h2>Patrimônio</h2>
-    ${(state.PatrimonioHistorico||[]).length ? state.PatrimonioHistorico.slice()
-      .sort((a,b)=>String(b.Mes).localeCompare(String(a.Mes))).map(pp=>
-      `<div class="row"><span>${fmtMonth(pp.Mes)}</span><span class="amt">${fmt(pp.SaldoTotal)}</span></div>`).join('')
-      : '<p class="empty">Nenhum registro ainda.</p>'}
-    <div class="toolbar" style="margin-top:12px"><button class="btn" data-act="snapshot-patrimonio">Registrar patrimônio do mês</button></div></section>
-  <section class="card"><h2>Diagnóstico</h2>
-    ${(()=>{ const probs = safe(()=>diagnostico(state, month), []);
-      return probs.length ? probs.map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')
-        : '<p class="pos">✓ Nenhum problema encontrado neste mês.</p>'; })()}</section>
-  <section class="card"><h2>Importar dados da planilha (JSON)</h2>
+    <div id="import2-out">${import2Out || ''}</div></section><section class="card"><h2>Importar dados da planilha (JSON)</h2>
     <p class="muted">Selecione o arquivo <strong>planilha-export.json</strong>: o app mostra a prévia com
     contagens e totais e <strong>só grava depois da sua confirmação</strong>, na sua família do Supabase.
     Rodar de novo <strong>não duplica</strong> (atualiza pelo mesmo ID). Usuários e senhas da planilha
@@ -533,7 +617,14 @@ function vMais(){
     ${mode==='supabase'
       ? `<label>Arquivo JSON da planilha<input type="file" id="import-file" accept="application/json,.json"></label>`
       : '<p class="warn">⚠ Entre com seu login do Supabase para importar. No modo demo nada é gravado.</p>'}
-    <div id="import-out">${importPreview || ''}</div></section>
+    <div id="import-out">${importPreview || ''}</div></section>`;
+}
+function vAdmin(){
+  const cfg = getConfig();
+  return `<section class="card"><h2>Diagnóstico</h2>
+    ${(()=>{ const probs = safe(()=>diagnostico(state, month), []);
+      return probs.length ? probs.map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')
+        : '<p class="pos">✓ Nenhum problema encontrado neste mês.</p>'; })()}</section>
   ${syncCard()}
   <section class="card"><h2>Configuração</h2>
     <p class="muted">${mode==='demo' ? 'Você está no MODO DEMO (dados fictícios, só neste aparelho).' : 'Conectado ao Supabase' + (cfg ? ' ('+esc(cfg.url)+')' : '') + (userEmail ? ' como '+esc(userEmail) : '') + '.'}</p>
@@ -544,6 +635,41 @@ function vMais(){
     </div>
     <p class="muted">Para instalar: abra no navegador do celular e use “Adicionar à tela inicial”.</p></section>`;
 }
+function vExtratos(){
+  const balances = safe(()=>accountBalances(state), []);
+  if (!extratoConta && balances.length) extratoConta = balances[0].Nome;
+  const st = extratoConta ? safe(()=>statement(state, extratoConta), null) : null;
+  const linhas = st ? st.linhas.filter(l => String(l.Data||'').slice(0,7) === month).slice().reverse() : [];
+  return `<div class="statement-legend">
+    <span class="legend-chip"><i class="legend-dot" style="background:#18834d"></i>Entrada</span>
+    <span class="legend-chip"><i class="legend-dot" style="background:#c34b3b"></i>Saída</span>
+    <span class="legend-chip"><i class="legend-dot" style="background:#2476c7"></i>Transferência recebida</span>
+    <span class="legend-chip"><i class="legend-dot" style="background:#9461c9"></i>Transferência enviada</span>
+  </div>
+  <div class="statement-layout">
+    <section class="card statement-accounts"><h2>Contas correntes</h2>
+    ${balances.length ? balances.map(c=>`<button class="statement-account ${c.Nome===extratoConta?'active':''}" data-extrato-conta="${esc(c.Nome)}">
+      <span>${esc(c.Nome)}</span><span class="balance ${amount(c.SaldoAtual)>=0?'pos':'neg'}">${fmt(c.SaldoAtual)}</span></button>`).join('')
+      : '<p class="empty">Nenhuma conta.</p>'}</section>
+    <section class="card"><h2>Extrato${extratoConta ? ' — ' + esc(extratoConta) : ''} · ${fmtMonth(month)}</h2>
+    ${st ? `<p class="muted">Saldo inicial ${fmt(st.saldoInicial)} · saldo atual <strong>${fmt(st.saldoAtual)}</strong></p>` : ''}
+    ${linhas.length ? linhas.map(l=>`<div class="row ${amount(l.Valor)>=0?'tx-entry':'tx-exit'}"><div><div class="t">${esc(l.Descricao||'')}</div>
+      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Status||'')}</div></div>
+      <div class="amt ${amount(l.Valor)>=0?'pos':'neg'}">${fmt(l.Valor)}<div class="s">saldo ${fmt(l.SaldoApos)}</div></div></div>`).join('')
+      : '<p class="empty">Sem movimentos neste mês.</p>'}
+    </section>
+  </div>`;
+}
+function vTransferencias(){
+  const lista = (state.Transferencias||[]).slice().sort((a,b)=>String(b.Data).localeCompare(String(a.Data)));
+  return `<div class="toolbar"><button class="btn primary" data-act="new-transfer">⇆ Nova transferência</button></div>
+  <section class="card"><h2>Transferências entre contas</h2>
+  ${lista.length ? lista.map(t=>`<div class="row"><div><div class="t">${esc(t.ContaOrigem||'')} → ${esc(t.ContaDestino||'')}</div>
+    <div class="s">${fmtDate(t.Data)}${t.Descricao?' · '+esc(t.Descricao):''}</div></div>
+    <div class="amt">${fmt(t.Valor)}</div></div>`).join('')
+    : '<p class="empty">Nenhuma transferência registrada.</p>'}</section>`;
+}
+
 // ---------- importação real do JSON da planilha ----------
 // Conversão idêntica a migracao/converter.mjs (mesmas tabelas e colunas do
 // schema). Gravação: upsert REST com o login do usuário (RLS), idempotente
@@ -1097,7 +1223,8 @@ async function confirmDelete(col, id){
 
 // ---------- eventos / início ----------
 document.addEventListener('click', async (e) => {
-  const nav = e.target.closest('[data-nav]'); if (nav){ view = nav.dataset.nav; render(); window.scrollTo(0,0); return; }
+  const nav = e.target.closest('[data-nav]'); if (nav){ view = nav.dataset.nav; sidebarOpen = false; render(); window.scrollTo(0,0); return; }
+  const ec = e.target.closest('[data-extrato-conta]'); if (ec){ extratoConta = ec.dataset.extratoConta; render(); return; }
   const edit = e.target.closest('[data-edit]'); if (edit){ const [col,id] = edit.dataset.edit.split(/:(.+)/);
     const item = state[col].find(x=>String(x.ID)===id);
     if (col === 'Orcamentos') budgetForm(item); else genericForm(col, item); return; }
@@ -1128,6 +1255,7 @@ document.addEventListener('click', async (e) => {
     await mutateMany([{ colecao:'Orcamentos', op:'insert', item:novo }],
       'Orçamento de ' + categoria + ' criado. Edite para separar débito/crédito.'); return; }
   const act = e.target.closest('[data-act]')?.dataset.act; if (!act) return;
+  if (act === 'toggle-menu'){ sidebarOpen = !sidebarOpen; render(); return; }
   if (act === 'prev-month'){ month = shiftMonth(month,-1); render(); }
   if (act === 'next-month'){ month = shiftMonth(month,1); render(); }
   if (act === 'enter-demo'){ mode='demo'; lsSet(LS.mode,mode); loadDemo(); render(); }
@@ -1201,7 +1329,7 @@ document.addEventListener('click', async (e) => {
   if (act === 'refresh'){ try { await sbLoadAll(); render(); toast('Dados atualizados.'); } catch(err){ toast('Erro ao atualizar: '+err.message, true); } }
   if (act === 'logout'){
     lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache);
-    mode=''; state=emptyState(); userEmail=''; view='inicio'; render();
+    mode=''; state=emptyState(); userEmail=''; view='dashboard'; sidebarOpen=false; render();
   }
 });
 document.addEventListener('input', (e) => {
