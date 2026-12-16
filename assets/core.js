@@ -1079,7 +1079,7 @@ export function lancamentosCsv(state, ym) {
 }
 // Importação CSV genérico / PicPay / texto colado, com prévia e dedup (paridade v2).
 function parseCsvRows(text) {
-  const linhas = String(text || '').replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
+  const linhas = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
   if (!linhas.length) return [];
   const delim = (linhas[0].match(/;/g) || []).length >= (linhas[0].match(/,/g) || []).length ? ';' : ',';
   return linhas.map(linha => {
@@ -1113,18 +1113,26 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
   const itens = [], erros = [];
   const header = rows.length ? rows[0].map(h => normalize(h)) : [];
   const idx = (...nomes) => header.findIndex(h => nomes.some(n => h.includes(n)));
-  const iData = idx('data'), iDesc = idx('descricao', 'historico', 'titulo', 'nome'),
+  const iData = idx('data'), iDesc = idx('descricao', 'origem / destino', 'origem', 'destino',
+      'historico', 'titulo', 'favorecido', 'estabelecimento', 'detalhe', 'nome'),
     iValor = idx('valor', 'quantia', 'amount'), iCat = idx('categoria'),
-    iConta = idx('conta'), iTipo = idx('tipo');
+    iConta = idx('conta'), iTipo = idx('tipo'), iForma = idx('forma'), iHora = idx('hora');
   const temCabecalho = iData >= 0 && iValor >= 0;
   const corpo = temCabecalho ? rows.slice(1) : rows;
   corpo.forEach((cols, i) => {
-    let data, desc, valorRaw, categoria = '', conta = contaPadrao, tipo = '';
+    let data, desc, valorRaw, categoria = '', conta = contaPadrao, tipo = '', forma = '', hora = '';
     if (temCabecalho) {
       data = parseDataFlex(cols[iData]); desc = cols[iDesc >= 0 ? iDesc : 1] || '';
       valorRaw = cols[iValor]; categoria = iCat >= 0 ? cols[iCat] : '';
       conta = (iConta >= 0 && cols[iConta]) || contaPadrao;
       tipo = iTipo >= 0 ? cols[iTipo] : '';
+      forma = iForma >= 0 ? cols[iForma] : '';
+      hora = iHora >= 0 ? cols[iHora] : '';
+    } else if (cols.length >= 5 && parseDataFlex(cols[0]) && /^\d{1,2}:\d{2}/.test(String(cols[1] || '').trim())) {
+      // PicPay sem cabeçalho (arquivo ou colado):
+      // 2026-12-13,15:47,"Compra realizada","Loja X","-R$ 41,90","Com saldo"
+      data = parseDataFlex(cols[0]); hora = String(cols[1] || '').trim();
+      tipo = cols[2] || ''; desc = cols[3] || ''; valorRaw = cols[4]; forma = cols[5] || '';
     } else {
       // texto colado: dd/mm/aaaa descrição valor
       const m = cols.join(' ').match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(.+?)\s+(-?R?\$?\s*[\d.,]+)\s*$/);
@@ -1135,27 +1143,42 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
     if (!data || !desc || !isFinite(v) || v === 0) {
       erros.push('Linha ' + (i + 1) + ' inválida (data/descrição/valor).'); return;
     }
-    const negativo = /-/.test(String(valorRaw)) || normalize(tipo).includes('saida') ||
-      normalize(tipo).includes('debito');
+    const nt = normalize(tipo), nf = normalize(forma), nd = normalize(desc);
+    const negativo = /[-−–]/.test(String(valorRaw)) || v < 0 ||
+      /saida|debito|compra|pagamento|pix enviado|transferencia enviada|saque/.test(nt);
+    const entrada = !negativo && (/pix recebido|recebido|deposito|credito|salario/.test(nt) || v > 0);
+    // Igual à v2: cartão/cofrinho/fatura não entram direto (evita duplicar).
+    let motivoRevisao = '';
+    if (nf.includes('com cartao')) motivoRevisao = 'Pagamento com cartão: revisar para não debitar o saldo da conta.';
+    else if (/dinheiro guardado|cofrinho/.test(nt + ' ' + nd)) motivoRevisao = 'Movimentação de cofrinho: classifique como transferência para a conta Cofre.';
+    else if (/fatura picpay card/.test(nd)) motivoRevisao = 'Pagamento de fatura: não lançar como despesa se as compras já estiverem registradas.';
     itens.push({ Data: data, Descricao: desc.trim(),
-      Tipo: negativo || v < 0 ? 'Saída' : 'Entrada',
-      Valor: money(Math.abs(v)), Categoria: categoria || suggestCategory(desc, state).categoria || '',
-      Conta: conta, Status: 'Pago', DataEfetivacao: data });
+      Tipo: entrada ? 'Entrada' : 'Saída',
+      Valor: money(Math.abs(v)),
+      Categoria: categoria || (suggestCategory(desc, state) || {}).categoria || '',
+      Conta: conta, Status: 'Pago', DataEfetivacao: data,
+      FormaPagamento: forma || 'Importação',
+      Observacoes: [tipo, hora].filter(Boolean).join(' - '),
+      revisar: !!motivoRevisao, motivoRevisao });
   });
   const existentes = new Set((state.Lancamentos || []).map(l =>
     String(l.Data).slice(0, 10) + '|' + normalize(l.Descricao) + '|' + money(l.Valor)));
   itens.forEach(it => {
     it.duplicado = existentes.has(it.Data + '|' + normalize(it.Descricao) + '|' + it.Valor);
   });
-  return { itens, erros, novos: itens.filter(i => !i.duplicado).length,
-    duplicados: itens.filter(i => i.duplicado).length };
+  return { itens, erros,
+    novos: itens.filter(i => !i.duplicado && !i.revisar).length,
+    duplicados: itens.filter(i => i.duplicado).length,
+    revisar: itens.filter(i => i.revisar && !i.duplicado).length };
 }
 export function applyImport(state, preview, { responsavel, idGen } = {}) {
   const gen = idGen || (() => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-  const criados = (preview.itens || []).filter(i => !i.duplicado).map(i => {
+  const criados = (preview.itens || []).filter(i => !i.duplicado && !i.revisar).map(i => {
     const l = { ID: gen(), Data: i.Data, Tipo: i.Tipo, Descricao: i.Descricao,
-      Categoria: i.Categoria || '', Conta: i.Conta || '', FormaPagamento: 'Importação',
+      Categoria: i.Categoria || '', Conta: i.Conta || '',
+      FormaPagamento: i.FormaPagamento || 'Importação',
       Valor: money(i.Valor), Status: 'Pago', DataEfetivacao: i.Data,
+      Observacoes: i.Observacoes || '',
       Responsavel: responsavel || 'Familiar' };
     state.Lancamentos.push(l);
     return l;

@@ -627,7 +627,8 @@ function vRelatorios(){
 }
 function vImportacoes(){
   return `<section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
-    <p class="muted">CSV genérico/PicPay (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
+    <p class="muted">CSV do PicPay (Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento),
+    CSV genérico (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
     Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
     PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
     <label>Conta padrão<select id="import-conta">${contas().map(c=>`<option>${esc(c)}</option>`).join('')}</select></label>
@@ -1391,22 +1392,40 @@ document.addEventListener('click', async (e) => {
   if (act === 'preview-import'){
     const texto = document.getElementById('import-texto')?.value || '';
     const conta = document.getElementById('import-conta')?.value || '';
-    if (!texto.trim()){ toast('Cole as linhas ou escolha o arquivo CSV.', true); return; }
-    import2Preview = previewImportText(state, texto, { contaPadrao:conta });
-    import2Out = `<p>${import2Preview.novos} novo(s) · ${import2Preview.duplicados} duplicado(s) (ignorados)</p>
-      ${import2Preview.erros.map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
-      ${import2Preview.itens.slice(0,30).map(i=>`<div class="row"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}</div>
-        <div class="s">${fmtDate(i.Data)} · ${esc(i.Categoria||'sem categoria')} · ${esc(i.Conta||'')}</div></div>
-        <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>`).join('')}
-      ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
+    if (!texto.trim()){
+      import2Out = '<p class="warn">⚠ Cole as linhas do extrato ou escolha o arquivo CSV primeiro.</p>';
+      render(); toast('Cole as linhas ou escolha o arquivo CSV.', true); return;
+    }
+    try {
+      import2Preview = previewImportText(state, texto, { contaPadrao:conta });
+      import2Out = `<p><strong>Prévia:</strong> ${import2Preview.novos} novo(s) · ${import2Preview.duplicados} duplicado(s) (ignorados)${import2Preview.revisar ? ' · ' + import2Preview.revisar + ' para revisar (não entram)' : ''}</p>
+        ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento) ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
+        ${import2Preview.erros.slice(0,10).map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
+        ${import2Preview.erros.length > 10 ? `<p class="warn">⚠ …e mais ${import2Preview.erros.length - 10} linha(s) não reconhecida(s).</p>` : ''}
+        ${import2Preview.itens.slice(0,30).map(i=>`<div class="row"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
+          <div class="s">${fmtDate(i.Data)} · ${esc(i.Categoria||'sem categoria')} · ${esc(i.Conta||'')}${i.motivoRevisao ? ' · ' + esc(i.motivoRevisao) : ''}</div></div>
+          <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>`).join('')}
+        ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
+    } catch (err) {
+      import2Preview = null;
+      import2Out = `<p class="neg"><strong>✗ Não consegui ler esse extrato:</strong> ${esc(err.message || err)}</p>
+        <p class="muted">Confira o arquivo/linhas e tente de novo. Se continuar, manda um print desta mensagem.</p>`;
+      toast('Erro ao ler o extrato: ' + (err.message || err), true);
+    }
     render();
+    document.getElementById('import2-out')?.scrollIntoView({ behavior:'smooth', block:'center' });
   }
   if (act === 'confirm-planilha-import'){ await confirmarImportacaoPlanilha(); return; }
   if (act === 'confirm-import'){
-    if (!import2Preview) return;
-    const r = applyImport(state, import2Preview, { idGen:uid });
-    import2Preview = null; import2Out = '';
-    await mutateMany(r.alteracoes, r.criados.length + ' lançamento(s) importado(s).');
+    if (!import2Preview){ toast('Toque em Ver prévia primeiro.', true); return; }
+    try {
+      const r = applyImport(state, import2Preview, { idGen:uid });
+      import2Preview = null; import2Out = '';
+      await mutateMany(r.alteracoes, r.criados.length + ' lançamento(s) importado(s).');
+    } catch (err) {
+      import2Out = `<p class="neg"><strong>✗ Importação não realizada:</strong> ${esc(err.message || err)}</p>`;
+      render(); toast('Erro ao importar: ' + (err.message || err), true);
+    }
   }
   if (act === 'export-csv') baixarArquivo('lancamentos-' + month + '.csv', lancamentosCsv(state, month));
   if (act === 'snapshot-patrimonio'){
@@ -1429,7 +1448,9 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'import-file' && e.target.files?.[0]) previewImport(e.target.files[0]);
   if (e.target.id === 'import-csv' && e.target.files?.[0])
     e.target.files[0].text().then(t => { const ta = document.getElementById('import-texto');
-      if (ta) ta.value = t; toast('Arquivo lido — toque em Ver prévia.'); });
+      if (ta) ta.value = t; toast('Arquivo lido — toque em Ver prévia.'); })
+      .catch(err => { import2Out = `<p class="neg"><strong>✗ Não consegui ler o arquivo:</strong> ${esc(err.message || err)}</p>`;
+        render(); toast('Erro ao ler o arquivo: ' + (err.message || err), true); });
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
