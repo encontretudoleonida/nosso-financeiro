@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico'];
@@ -35,7 +35,8 @@ let view = 'inicio';
 let month = ymOf(new Date());
 let filterTipo = ''; let search = '';
 let cacheAt = null; let userEmail = '';
-let importPreview = null; let import2Out = ''; let import2Preview = null; let recOut = '';
+let importPreview = null; let planilhaDados = null; let planilhaBusy = false;
+let import2Out = ''; let import2Preview = null; let recOut = '';
 let syncStatus = null; // última sincronização banco -> planilha (tabela sync_status)
 
 function emptyState(){ return Object.fromEntries(COLLECTIONS.map(c => [c, []])); }
@@ -524,9 +525,14 @@ function vMais(){
     ${(()=>{ const probs = safe(()=>diagnostico(state, month), []);
       return probs.length ? probs.map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')
         : '<p class="pos">✓ Nenhum problema encontrado neste mês.</p>'; })()}</section>
-  <section class="card"><h2>Importar prévia (JSON da planilha)</h2>
-    <p class="muted">Aqui é <strong>só prévia</strong>: mostra contagens e totais e <strong>não grava nada</strong>. A gravação real é feita pelo script de migração, fora do app.</p>
-    <label>Arquivo JSON<input type="file" id="import-file" accept="application/json,.json"></label>
+  <section class="card"><h2>Importar dados da planilha (JSON)</h2>
+    <p class="muted">Selecione o arquivo <strong>planilha-export.json</strong>: o app mostra a prévia com
+    contagens e totais e <strong>só grava depois da sua confirmação</strong>, na sua família do Supabase.
+    Rodar de novo <strong>não duplica</strong> (atualiza pelo mesmo ID). Usuários e senhas da planilha
+    <strong>não</strong> são importados — o login é o do Supabase.</p>
+    ${mode==='supabase'
+      ? `<label>Arquivo JSON da planilha<input type="file" id="import-file" accept="application/json,.json"></label>`
+      : '<p class="warn">⚠ Entre com seu login do Supabase para importar. No modo demo nada é gravado.</p>'}
     <div id="import-out">${importPreview || ''}</div></section>
   ${syncCard()}
   <section class="card"><h2>Configuração</h2>
@@ -538,19 +544,242 @@ function vMais(){
     </div>
     <p class="muted">Para instalar: abra no navegador do celular e use “Adicionar à tela inicial”.</p></section>`;
 }
+// ---------- importação real do JSON da planilha ----------
+// Conversão idêntica a migracao/converter.mjs (mesmas tabelas e colunas do
+// schema). Gravação: upsert REST com o login do usuário (RLS), idempotente
+// por (household_id, legacy_id). Sem service_role, sem senha no arquivo:
+// abas fora de IMP_TABELAS (ex.: Usuarios) são ignoradas de propósito.
+const IMP_TABELAS = {
+  Contas:'contas', Categorias:'categorias', Lancamentos:'lancamentos',
+  Cartoes:'cartoes', ComprasCartao:'compras_cartao', Faturas:'faturas',
+  Orcamentos:'orcamentos', OrcamentoFontes:'orcamento_fontes',
+  OrcamentoCategorias:'orcamento_categorias', OrcamentoHistorico:'orcamento_historico',
+  Transferencias:'transferencias', Recorrentes:'recorrentes', Metas:'metas',
+  RegrasCategoria:'regras_categoria', PatrimonioHistorico:'patrimonio_historico',
+  Configuracoes:'configuracoes'
+};
+const IMP_CAMPOS = {
+  CriadoEm:'criado_em', Data:'data', Tipo:'tipo', Descricao:'descricao',
+  Categoria:'categoria', Conta:'conta', FormaPagamento:'forma_pagamento',
+  Valor:'valor', Status:'status', Vencimento:'vencimento',
+  Competencia:'competencia', Responsavel:'responsavel', Observacoes:'observacoes',
+  ParcelaAtual:'parcela_atual', TotalParcelas:'total_parcelas', Anexo:'anexo',
+  CartaoID:'cartao_id', DataEfetivacao:'data_efetivacao',
+  TransferenciaID:'transferencia_id', FaturaID:'fatura_id',
+  Nome:'nome', SaldoInicial:'saldo_inicial', Ativa:'ativa', Ativo:'ativo',
+  CategoriaPai:'categoria_pai', Mes:'mes', Limite:'limite',
+  OrcamentoID:'orcamento_id', TipoFonte:'tipo_fonte', FonteID:'fonte_id',
+  NomeFonte:'nome_fonte', DataInicio:'data_inicio', DataFim:'data_fim',
+  DataAlteracao:'data_alteracao', Usuario:'usuario',
+  ValorTotalAnterior:'valor_total_anterior', ValorTotalNovo:'valor_total_novo',
+  DistribuicaoAnteriorJSON:'distribuicao_anterior_json',
+  DistribuicaoNovaJSON:'distribuicao_nova_json',
+  ContaOrigem:'conta_origem', ContaDestino:'conta_destino',
+  LancamentoOrigemID:'lancamento_origem_id', LancamentoDestinoID:'lancamento_destino_id',
+  Origem:'origem', Emissor:'emissor', Titular:'titular', FinalCartao:'final_cartao',
+  LimiteTotal:'limite_total', DisponivelInicial:'disponivel_inicial',
+  DataCadastro:'data_cadastro', DiaFechamento:'dia_fechamento',
+  DiaVencimento:'dia_vencimento', ContaPagamento:'conta_pagamento',
+  DataCompra:'data_compra', Estabelecimento:'estabelecimento',
+  ValorTotal:'valor_total', ValorParcela:'valor_parcela',
+  CompetenciaFatura:'competencia_fatura', ChaveImportacao:'chave_importacao',
+  DataPagamento:'data_pagamento', ImportacaoID:'importacao_id',
+  AjusteManual:'ajuste_manual', Frequencia:'frequencia',
+  ParcelasRestantes:'parcelas_restantes', Prioridade:'prioridade',
+  ValorAlvo:'valor_alvo', DataAlvo:'data_alvo', Pausada:'pausada',
+  ValorAtual:'valor_atual', Campo:'campo', Operador:'operador',
+  SaldoTotal:'saldo_total', Chave:'chave'
+};
+const IMP_DATAS = new Set(['data','vencimento','data_efetivacao','data_cadastro',
+  'data_compra','data_pagamento','data_inicio','data_fim','data_alvo']);
+const IMP_DATAS_HORA = new Set(['criado_em','data_alteracao']);
+const IMP_NUMEROS = new Set(['valor','saldo_inicial','limite','valor_total_anterior',
+  'valor_total_novo','limite_total','disponivel_inicial','valor_total',
+  'valor_parcela','ajuste_manual','valor_alvo','valor_atual','saldo_total']);
+const IMP_INTEIROS = new Set(['parcela_atual','total_parcelas','dia_fechamento',
+  'dia_vencimento','parcelas_restantes']);
+const IMP_BOOLEANOS = new Set(['ativa','ativo','pausada']);
+
+function impDataISO(v){
+  if (v === null || v === undefined || v === '') return null;
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) { const d = `${m[1]}-${m[2]}-${m[3]}`; return isValidDateStr(d) ? d : null; }
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) {
+    const d = `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+    return isValidDateStr(d) ? d : null;
+  }
+  return null;
+}
+function impDataHoraISO(v){
+  const d = impDataISO(v);
+  if (!d) return null;
+  const m = String(v).match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  const hora = m ? `${m[1].padStart(2,'0')}:${m[2]}:${m[3] || '00'}` : '12:00:00';
+  return `${d}T${hora}-03:00`;
+}
+function impBool(v){
+  if (typeof v === 'boolean') return v;
+  return ['true','sim','1','ativo'].includes(String(v || '').trim().toLowerCase());
+}
+/** Export {Aba: [[cabecalho], [linha], ...]} -> linhas Supabase por tabela. */
+function impConverter(exportJson){
+  const tabelas = {}; const avisos = []; const ignoradas = [];
+  for (const aba of Object.keys(exportJson || {}))
+    if (!(aba in IMP_TABELAS)) ignoradas.push(aba);
+  for (const [aba, tabela] of Object.entries(IMP_TABELAS)){
+    const linhas = Array.isArray(exportJson?.[aba]) ? exportJson[aba] : [];
+    if (!linhas.length || !Array.isArray(linhas[0])) { tabelas[tabela] = []; continue; }
+    const hdr = linhas[0];
+    const objetos = linhas.slice(1)
+      .filter(r => Array.isArray(r) && r.some(c => c !== '' && c !== null && c !== undefined))
+      .map(r => {
+        const o = {};
+        hdr.forEach((h, i) => { if (h && !String(h).startsWith('LEGADO_')) o[h] = r[i] === undefined ? '' : r[i]; });
+        return o;
+      });
+    tabelas[tabela] = objetos.map((row, idx) => {
+      const linha = { legacy_id: row.ID ? String(row.ID) : `${tabela}-${idx + 1}` };
+      for (const [campo, coluna] of Object.entries(IMP_CAMPOS)){
+        if (!(campo in row)) continue;
+        const v = row[campo];
+        if (v === '' || v === undefined || v === null){
+          // colunas booleanas são NOT NULL no schema: vazio vira o padrão
+          linha[coluna] = IMP_BOOLEANOS.has(coluna) ? coluna !== 'pausada' : null;
+          continue;
+        }
+        if (IMP_DATAS.has(coluna)){
+          linha[coluna] = impDataISO(v);
+          if (!linha[coluna]) avisos.push(`${aba}[${idx + 1}].${campo} data inválida: ${v}`);
+        } else if (IMP_DATAS_HORA.has(coluna)){
+          linha[coluna] = impDataHoraISO(v);
+        } else if ((tabela === 'configuracoes' || tabela === 'regras_categoria') && coluna === 'valor'){
+          linha[coluna] = String(v); // texto livre / termo da regra, não dinheiro
+        } else if (coluna === 'prioridade'){
+          // regras_categoria.prioridade é integer; recorrentes.prioridade é text
+          if (tabela === 'regras_categoria'){
+            const n = parseInt(v, 10); linha[coluna] = isFinite(n) ? n : null;
+          } else linha[coluna] = String(v);
+        } else if (IMP_NUMEROS.has(coluna)){
+          const n = amount(v);
+          linha[coluna] = isFinite(n) ? money(n) : null;
+          if (!isFinite(n)) avisos.push(`${aba}[${idx + 1}].${campo} valor inválido: ${v}`);
+        } else if (IMP_INTEIROS.has(coluna)){
+          const n = parseInt(v, 10);
+          linha[coluna] = isFinite(n) ? n : null;
+        } else if (IMP_BOOLEANOS.has(coluna)){
+          linha[coluna] = impBool(v);
+        } else if (coluna.endsWith('_json')){
+          try { linha[coluna] = typeof v === 'string' ? JSON.parse(v) : v; }
+          catch { linha[coluna] = null; avisos.push(`${aba}[${idx + 1}].${campo} JSON inválido`); }
+        } else {
+          linha[coluna] = String(v);
+        }
+      }
+      for (const col of ['mes','competencia','competencia_fatura']){
+        if (linha[col] && !/^\d{4}-\d{2}$/.test(linha[col])){
+          const d = impDataISO(linha[col]); linha[col] = d ? d.slice(0, 7) : linha[col];
+        }
+      }
+      return linha;
+    });
+  }
+  return { tabelas, avisos, ignoradas };
+}
 function previewImport(file){
   file.text().then(txt => {
     let data; try { data = JSON.parse(txt); } catch { toast('JSON inválido.', true); return; }
-    const byLower = {}; for (const [k,v] of Object.entries(data||{})) byLower[k.toLowerCase()] = v;
-    const rows = COLLECTIONS.map(c => {
-      const arr = Array.isArray(byLower[c.toLowerCase()]) ? byLower[c.toLowerCase()] : [];
-      const total = arr.reduce((a,r)=>a+amount(r.Valor ?? r.valor ?? r.ValorTotal ?? r.valor_total),0);
-      return `<tr><td>${c}</td><td>${arr.length}</td><td>${total ? fmt(total) : '—'}</td></tr>`;
+    if (!data || typeof data !== 'object' || Array.isArray(data)){
+      toast('Arquivo inesperado: esperado o JSON exportado da planilha (abas com cabeçalho).', true); return;
+    }
+    const conv = impConverter(data);
+    const total = Object.values(conv.tabelas).reduce((s, l) => s + l.length, 0);
+    if (!total){ toast('Nenhum registro reconhecido neste arquivo. Confira se é o planilha-export.json.', true); return; }
+    planilhaDados = conv;
+    const rows = Object.entries(IMP_TABELAS).map(([aba, tabela]) => {
+      const arr = conv.tabelas[tabela] || [];
+      const soma = arr.reduce((a, r) => a + amount(r.valor ?? r.valor_total ?? 0), 0);
+      return `<tr><td>${esc(aba)}</td><td>${arr.length}</td><td>${soma ? fmt(soma) : '—'}</td></tr>`;
     }).join('');
-    importPreview = `<table><thead><tr><th>Coleção</th><th>Registros</th><th>Total (Valor)</th></tr></thead><tbody>${rows}</tbody></table>
-      <p class="muted">Prévia apenas — nada foi gravado. Use o script de migração para gravar no Supabase.</p>`;
+    importPreview = `<p><strong>Prévia: ${total} registro(s)</strong> — nada gravado ainda.</p>
+      <table><thead><tr><th>Aba</th><th>Registros</th><th>Total (Valor)</th></tr></thead><tbody>${rows}</tbody></table>
+      ${conv.ignoradas.length ? `<p class="muted">Abas ignoradas (não importadas): ${conv.ignoradas.map(esc).join(', ')}.</p>` : ''}
+      ${conv.avisos.slice(0, 20).map(a => `<p class="warn">⚠ ${esc(a)}</p>`).join('')}
+      ${conv.avisos.length > 20 ? `<p class="muted">…e mais ${conv.avisos.length - 20} aviso(s).</p>` : ''}
+      <p class="muted">Ao confirmar, os registros são gravados/atualizados na sua família
+      (rodar de novo não duplica). Confira as contagens antes de confirmar.</p>
+      <div class="toolbar" style="margin-top:10px">
+        <button class="btn primary" data-act="confirm-planilha-import" ${planilhaBusy ? 'disabled' : ''}>
+        Confirmar importação de ${total} registro(s)</button></div>`;
     render();
-  }).catch(()=>toast('Não consegui ler o arquivo.', true));
+  }).catch(() => toast('Não consegui ler o arquivo.', true));
+}
+async function confirmarImportacaoPlanilha(){
+  if (planilhaBusy) return;
+  if (mode !== 'supabase' || !getSession()?.access_token){
+    toast('Entre com seu login do Supabase para importar.', true); return;
+  }
+  const cfg = getConfig();
+  if (!cfg) { toast('Supabase não configurado neste aparelho.', true); return; }
+  if (/service_role/i.test(cfg.anonKey || '')){
+    toast('Configuração recusada: nunca use a service_role no app.', true); return;
+  }
+  if (!planilhaDados) { toast('Selecione o arquivo JSON primeiro.', true); return; }
+  const total = Object.values(planilhaDados.tabelas).reduce((s, l) => s + l.length, 0);
+  if (!confirm(`Importar ${total} registro(s) da planilha para a sua família?\n\n` +
+    'Registros com o mesmo ID serão atualizados (não duplica). Nada é apagado.')) return;
+  planilhaBusy = true;
+  const relatorio = [];
+  try {
+    await sbRefreshIfNeeded();
+    const membros = await sbFetch('/rest/v1/household_members?select=household_id,papel');
+    if (!membros?.length)
+      throw new Error('Seu login ainda não está ligado à família. Rode o bloco de setup no Supabase.');
+    if (membros.length !== 1)
+      throw new Error(`Esperava exatamente 1 família para este login; achei ${membros.length}.`);
+    const householdId = membros[0].household_id;
+    for (const [tabela, linhas] of Object.entries(planilhaDados.tabelas)){
+      if (!linhas.length) continue;
+      importPreview = `<p>Importando… <strong>${esc(tabela)}</strong> (${linhas.length} registro(s))</p>`;
+      render();
+      try {
+        for (let i = 0; i < linhas.length; i += 200){
+          const lote = linhas.slice(i, i + 200).map(l => ({ ...l, household_id: householdId }));
+          await sbFetch(`/rest/v1/${tabela}?on_conflict=household_id,legacy_id`, {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify(lote)
+          });
+        }
+        relatorio.push({ tabela, ok: true, n: linhas.length });
+      } catch (e) {
+        relatorio.push({ tabela, ok: false, n: linhas.length, erro: e.message });
+      }
+    }
+    const falhas = relatorio.filter(r => !r.ok);
+    const gravados = relatorio.filter(r => r.ok).reduce((s, r) => s + r.n, 0);
+    importPreview = `<p><strong>${falhas.length ? 'Importação parcial' : '✓ Importação concluída'}:
+      ${gravados} registro(s) gravado(s)/atualizado(s).</strong></p>
+      <table><thead><tr><th>Tabela</th><th>Registros</th><th>Resultado</th></tr></thead><tbody>
+      ${relatorio.map(r => `<tr><td>${esc(r.tabela)}</td><td>${r.n}</td>
+        <td>${r.ok ? '<span class="pos">✓ ok</span>' : `<span class="neg">✗ ${esc(r.erro)}</span>`}</td></tr>`).join('')}
+      </tbody></table>
+      ${falhas.length
+        ? '<p class="muted">As tabelas com erro não foram gravadas. Corrija e confirme de novo — ' +
+          'o que já entrou não duplica.</p><div class="toolbar" style="margin-top:10px">' +
+          '<button class="btn primary" data-act="confirm-planilha-import">Tentar de novo</button></div>'
+        : '<p class="muted">Dados atualizados na tela. Confira os totais em Início e Orçamentos.</p>'}`;
+    if (!falhas.length) planilhaDados = null;
+    try { await sbLoadAll(); } catch (e) { toast('Gravado, mas não consegui recarregar: ' + e.message, true); }
+    render();
+    toast(falhas.length ? 'Importação parcial — veja o relatório.' : 'Importação concluída.',
+      !!falhas.length);
+  } catch (e) {
+    importPreview = `<p class="neg"><strong>✗ Importação não realizada:</strong> ${esc(e.message)}</p>
+      <p class="muted">Nada foi gravado nesta tentativa. Confira o login e tente de novo.</p>`;
+    render(); toast('Erro na importação: ' + e.message, true);
+  } finally { planilhaBusy = false; }
 }
 
 // ---------- formulários ----------
@@ -956,6 +1185,7 @@ document.addEventListener('click', async (e) => {
       ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
     render();
   }
+  if (act === 'confirm-planilha-import'){ await confirmarImportacaoPlanilha(); return; }
   if (act === 'confirm-import'){
     if (!import2Preview) return;
     const r = applyImport(state, import2Preview, { idGen:uid });
