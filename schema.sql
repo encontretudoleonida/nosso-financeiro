@@ -169,6 +169,7 @@ create table if not exists public.compras_cartao (
   chave_importacao    text,  -- deduplica importação de fatura/extrato
   criado_em           timestamptz,
   responsavel         text,
+  status              text not null default 'Aberta',  -- Aberta/Cancelada (auditoria 2026-12-16)
   created_at          timestamptz not null default now(),
   updated_at          timestamptz not null default now(),
   unique (household_id, legacy_id)
@@ -314,6 +315,7 @@ create table if not exists public.metas (
   pausada        boolean not null default false,
   responsavel    text,
   criado_em      timestamptz,
+  conta          text,  -- conta onde o aporte fica guardado (auditoria 2026-12-16)
   created_at     timestamptz not null default now(),
   updated_at     timestamptz not null default now(),
   unique (household_id, legacy_id)
@@ -1154,11 +1156,66 @@ alter table public.sync_status enable row level security;
 
 drop policy if exists sync_status_select on public.sync_status;
 create policy sync_status_select on public.sync_status
-  for select using (public.is_household_member(household_id));
+  for select to authenticated using (public.is_household_member(household_id));
 
 drop policy if exists sync_status_insert on public.sync_status;
 create policy sync_status_insert on public.sync_status
-  for insert with check (public.is_household_member(household_id));
+  for insert to authenticated with check (public.is_household_member(household_id));
 
 -- sem update/delete pelo app: histórico de sincronização é imutável
 -- para membros comuns (correção só pelo painel do Supabase).
+-- NOSSO FINANCEIRO v3 — lotes de importação (idempotente, pode rodar de novo)
+-- Rodar no Supabase > SQL Editor ANTES de publicar a versão do app com
+-- "Importações realizadas". Sem isto, importar CSV falha com erro visível.
+alter table public.lancamentos add column if not exists importacao_id text;
+create index if not exists lancamentos_importacao_idx
+  on public.lancamentos (household_id, importacao_id);
+
+create table if not exists public.importacoes (
+  id              uuid primary key default gen_random_uuid(),
+  household_id    uuid not null references public.households (id) on delete cascade,
+  legacy_id       text,
+  arquivo         text,
+  origem          text,
+  quantidade      integer not null default 0 check (quantidade >= 0),
+  valor_total     numeric(14,2),
+  data_importacao timestamptz not null default now(),
+  responsavel     text,
+  criado_em       timestamptz,
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now(),
+  unique (household_id, legacy_id)
+);
+alter table public.importacoes enable row level security;
+drop policy if exists importacoes_select_membro on public.importacoes;
+create policy importacoes_select_membro on public.importacoes
+  for select to authenticated using (public.is_household_member(household_id));
+drop policy if exists importacoes_insert_membro on public.importacoes;
+create policy importacoes_insert_membro on public.importacoes
+  for insert to authenticated with check (public.is_household_member(household_id));
+drop policy if exists importacoes_update_membro on public.importacoes;
+create policy importacoes_update_membro on public.importacoes
+  for update to authenticated
+  using (public.is_household_member(household_id))
+  with check (public.is_household_member(household_id));
+drop policy if exists importacoes_delete_membro on public.importacoes;
+create policy importacoes_delete_membro on public.importacoes
+  for delete to authenticated using (public.is_household_member(household_id));
+
+revoke all on public.sync_status from anon;
+grant select, insert on public.sync_status to authenticated;
+
+revoke all on public.importacoes from anon;
+grant select, insert, update, delete on public.importacoes to authenticated;
+
+-- ============================================================================
+-- Auditoria 2026-12-16: colunas que faltavam em bancos já criados
+-- (compras_cartao.status e metas.conta existiam na tela, mas não no banco:
+-- cancelar compra / conta da meta não persistiam). Idempotente.
+-- ============================================================================
+alter table public.compras_cartao
+  add column if not exists status text not null default 'Aberta';
+update public.compras_cartao set status = 'Aberta'
+ where status is null or status = '';
+alter table public.metas
+  add column if not exists conta text;

@@ -67,14 +67,16 @@ export function isActive(v) {
 
 /** Lançamentos que nunca entram em resumo/orçamento (transferência e pagamento de fatura). */
 export function isExcludedLancamento(x) {
-  return !!x.TransferenciaID ||
+  return !!x.TransferenciaID || !!x.FaturaID ||
     String(x.Tipo || '').toLowerCase().includes('transfer') ||
     ['pagamento de fatura de cartao', 'transferencia entre contas'].includes(normalize(x.Categoria));
 }
 
 /** Espelho de compra no cartão: não sai do saldo da conta (sai no pagamento da fatura). */
 export function isCardMirror(x) {
-  return normalize(x.FormaPagamento) === 'credito' && !!x.CartaoID;
+  // 'Crédito', 'Crédito à vista' e 'Crédito parcelado' com cartão são espelho:
+  // quem conta é a compra no cartão (orçamento) e o pagamento da fatura (saldo).
+  return normalize(x.FormaPagamento).startsWith('credito') && !!x.CartaoID;
 }
 
 function linkedLaunchIds(purchases) {
@@ -157,7 +159,14 @@ export function budgetSummary(state, ym) {
   const budgets = (state.Orcamentos || []).filter(b => String(b.Mes || '').slice(0, 7) === ym);
   const tx = state.Lancamentos || [], purchases = state.ComprasCartao || [];
   const cards = state.Cartoes || [], accounts = state.Contas || [];
-  const allocations = (state.OrcamentoFontes || []).filter(a => isActive(a.Ativo));
+  // Fonte ativa DUPLICADA idêntica (mesmo orçamento/tipo/fonte/limite, bug
+  // da edição 2026-12-16) conta uma vez só — senão o limite dobra na tela.
+  const allocations = [];
+  const fontesVistas = new Set();
+  (state.OrcamentoFontes || []).filter(a => isActive(a.Ativo)).forEach(a => {
+    const k = [a.OrcamentoID, a.TipoFonte, a.FonteID, money(a.Limite), normalize(a.NomeFonte)].join('|');
+    if (!fontesVistas.has(k)) { fontesVistas.add(k); allocations.push(a); }
+  });
   const linked = linkedLaunchIds(purchases);
   const amt = x => Math.abs(amount(x.Valor) || 0);
 
@@ -246,6 +255,8 @@ function isTransferOrExcludedSummary(x) {
   return !!x.TransferenciaID ||
     String(x.Tipo || '').toLowerCase().includes('transfer') ||
     ['Transferência entre contas'].includes(String(x.Categoria || '').trim()) ||
+    // perna de entrada do aporte (dinheiro só mudou de conta p/ a meta)
+    (isEntrada(x) && normalize(x.Categoria) === 'aporte a meta') ||
     isCardMirror(x);
 }
 
@@ -257,7 +268,8 @@ export function summary(state, ym) {
     String(x.Data || x.DataEfetivacao || '').slice(0, 7) === ym &&
     !isTransferOrExcludedSummary(x));
   const pendingMonth = tx.filter(x => {
-    if (!isPending(x.Status) || isCancelled(x.Status) || isTransferOrExcludedSummary(x)) return false;
+    // pagamento de fatura pendente já entra como fatura no plano/previsão
+    if (!isPending(x.Status) || isCancelled(x.Status) || isTransferOrExcludedSummary(x) || x.FaturaID) return false;
     return String(x.Vencimento || x.Data || x.Competencia || '').slice(0, 7) === ym;
   });
   const sum = (arr, type) => arr.filter(x => tipoNorm(x) === normalize(type))
@@ -287,13 +299,14 @@ export function accountBalances(state) {
     const v = Math.abs(amount(x.Valor) || 0), type = String(x.Tipo || '');
     if (normalize(type).includes('transfer')) {
       const tr = transfers.find(t => String(t.ID) === String(x.TransferenciaID));
-      if (tr) return normalize(tr.ContaDestino) === normalize(contaNome) ? v : -v;
+      if (tr) return normalize(tr.ContaDestino) === normalize(contaNome) ? v
+        : normalize(tr.ContaOrigem) === normalize(contaNome) ? -v : 0;
       return 0; // perna legada sem registro: não inventa direção
     }
     return isEntrada(x) ? v : (isSaida(x) ? -v : 0);
   };
   return (state.Contas || []).map(c => {
-    const mov = settled.filter(x => String(x.Conta || '') === String(c.Nome))
+    const mov = settled.filter(x => normalize(x.Conta) === normalize(c.Nome))
       .reduce((s, x) => s + signed(x, c.Nome), 0);
     return {
       ID: String(c.ID || ''), Nome: String(c.Nome || ''), Tipo: String(c.Tipo || ''),
@@ -319,7 +332,7 @@ export function cardStates(state, hojeISO) {
     const disponivel = money((amount(c.DisponivelInicial) || 0) - novas + pagas);
     const faturas = (state.Faturas || []).filter(f => String(f.CartaoID) === String(c.ID))
       .slice().sort((a, b) => String(a.Competencia).localeCompare(String(b.Competencia)));
-    const proxima = faturas.find(f => normalize(f.Status) !== 'paga' && !isCancelled(f.Status)) || null;
+    const proxima = faturas.find(f => normalize(f.Status) !== 'paga' && !isCancelled(f.Status) && faturaRestante(state, f) > 0) || null;
     return {
       ...c, ID: String(c.ID || ''), Nome: String(c.Nome || ''),
       LimiteTotal: money(c.LimiteTotal), DisponivelAtual: disponivel,
@@ -349,6 +362,17 @@ export function invoiceDisplayStatus(fatura, cartao, hojeISO) {
 }
 
 /** Competência da fatura de uma compra pelo dia de fechamento (compra após fechar -> mês seguinte). */
+/** Vencimento da fatura da competência: se o dia de vencimento é <= dia de
+ * fechamento, vence no mês SEGUINTE (ex.: fecha 25, vence dia 5 do mês que vem).
+ * PicPay (fecha 3, vence 10) continua vencendo no mesmo mês da competência. */
+export function vencimentoFatura(competencia, diaFechamento, diaVencimento) {
+  const comp = String(competencia || '').slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(comp)) return '';
+  const fech = Math.min(31, Math.max(1, parseInt(diaFechamento, 10) || 31));
+  const venc = Math.min(31, Math.max(1, parseInt(diaVencimento, 10) || 10));
+  const mesVenc = venc <= fech ? addMonths(comp, 1) : comp;
+  return mesVenc + '-' + String(Math.min(venc, daysInMonth(mesVenc))).padStart(2, '0');
+}
 export function competenciaFatura(dataCompraISO, diaFechamento) {
   const d = String(dataCompraISO || '').slice(0, 10);
   if (!isValidDateStr(d)) return '';
@@ -405,41 +429,61 @@ export function isValidDateStr(s) {
   return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
 }
 
-/** Ocorrências de um recorrente mensal entre duas datas (dia limitado ao fim do mês). */
+/** Ocorrências de um recorrente entre duas datas.
+ * Mensal/anual: dia limitado ao fim do mês. Semanal/quinzenal: ancoradas na
+ * DataInicio (mesmo dia da semana / a cada 15 dias), não no dia da consulta.
+ * ParcelasRestantes conta a partir da DataInicio (ocorrências passadas já
+ * consomem o restante), não a partir da janela consultada. */
 export function recurringOccurrences(rec, deISO, ateISO) {
   if (!rec || !isActive(rec.Ativo)) return [];
-  if (!isValidDateStr(String(deISO || '').slice(0, 10)) ||
-      !isValidDateStr(String(ateISO || '').slice(0, 10))) return [];
+  const de = String(deISO || '').slice(0, 10), ate = String(ateISO || '').slice(0, 10);
+  if (!isValidDateStr(de) || !isValidDateStr(ate) || de > ate) return [];
   const dia = Math.min(31, Math.max(1, parseInt(rec.DiaVencimento || 1, 10) || 1));
   const inicio = String(rec.DataInicio || '').slice(0, 10);
   const fim = String(rec.DataFim || '').slice(0, 10);
   const freq = normalize(rec.Frequencia || 'mensal');
   const restantes = rec.ParcelasRestantes == null || rec.ParcelasRestantes === ''
     ? null : Math.max(0, parseInt(rec.ParcelasRestantes, 10) || 0);
-  const out = [];
-  const dentro = data => data >= deISO && data <= ateISO &&
-    (!isValidDateStr(inicio) || data >= inicio) && (!isValidDateStr(fim) || data <= fim);
-  if (freq.includes('semanal')) {
-    let data = isValidDateStr(inicio) && inicio > deISO ? inicio : String(deISO).slice(0, 10);
-    while (data <= ateISO && out.length < 60) {
-      if (dentro(data)) out.push({ data, chave: data });
-      data = addDays(data, 7);
+  if (restantes === 0) return [];
+  const temInicio = isValidDateStr(inicio), temFim = isValidDateStr(fim);
+  const dentro = data => data >= de && data <= ate &&
+    (!temInicio || data >= inicio) && (!temFim || data <= fim);
+  let todas = []; // desde o início, p/ ParcelasRestantes contar certo
+  if (freq.includes('semanal') || freq.includes('quinzenal')) {
+    const passo = freq.includes('quinzenal') ? 15 : 7;
+    const ancora = temInicio ? inicio : de;
+    let data = ancora;
+    if (data < de) { // pula direto p/ perto da janela, mantendo a âncora
+      const saltos = Math.floor(daysBetween(data, de) / passo);
+      data = addDays(data, saltos * passo);
+      // ocorrências já passadas consomem ParcelasRestantes
+      if (restantes != null) {
+        const passadas = Math.max(0, Math.floor(daysBetween(ancora, de) / passo) +
+          (addDays(ancora, Math.floor(daysBetween(ancora, de) / passo) * passo) < de ? 1 : 0));
+        if (passadas >= restantes) return [];
+        todas = Array.from({ length: passadas }, () => null);
+      }
+      while (data < de) data = addDays(data, passo); // já contada em passadas
+    }
+    while (data <= ate && todas.length < 400) {
+      if ((!temInicio || data >= inicio) && (!temFim || data <= fim)) todas.push(data);
+      data = addDays(data, passo);
     }
   } else {
     const passo = freq.includes('anual') ? 12 : 1;
-    let ym = String(deISO).slice(0, 7);
-    const ymFim = String(ateISO).slice(0, 7);
-    // anual ancora no mês do início (ou do vencimento)
-    if (passo === 12 && isValidDateStr(inicio)) {
-      while (ym < inicio.slice(0, 7)) ym = addMonths(ym, 1);
-    }
-    while (ym <= ymFim) {
+    let ym = temInicio && inicio.slice(0, 7) < de.slice(0, 7) ? inicio.slice(0, 7) : de.slice(0, 7);
+    if (passo === 12 && temInicio) ym = inicio.slice(0, 7);
+    const ymFim = ate.slice(0, 7);
+    let guarda = 0;
+    while (ym <= ymFim && guarda++ < 600) {
       const data = ym + '-' + String(Math.min(dia, daysInMonth(ym))).padStart(2, '0');
-      if (dentro(data)) out.push({ data, chave: ym });
+      if ((!temInicio || data >= inicio) && (!temFim || data <= fim)) todas.push(data);
       ym = addMonths(ym, passo);
     }
   }
-  return restantes == null ? out : out.slice(0, restantes);
+  const limitadas = restantes == null ? todas : todas.slice(0, restantes);
+  return limitadas.filter(d => d && dentro(d))
+    .map(data => ({ data, chave: (freq.includes('semanal') || freq.includes('quinzenal')) ? data : data.slice(0, 7) }));
 }
 
 export function faturaPagaValor(state, f) {
@@ -575,17 +619,32 @@ const CATEGORY_HINTS = [
 ];
 
 /** Sugestão de categoria: regras cadastradas > histórico do próprio usuário > dicas comuns. */
-export function suggestCategory(descricao, state) {
+export function regrasOrdenadas(state) {
+  return ((state && state.RegrasCategoria) || [])
+    .filter(r => (r.Ativo === undefined || isActive(r.Ativo)) && normalize(r.Padrao || r.Valor))
+    .slice().sort((a, b) => {
+      const pa = a.Prioridade == null || a.Prioridade === '' ? 9999 : amount(a.Prioridade);
+      const pb = b.Prioridade == null || b.Prioridade === '' ? 9999 : amount(b.Prioridade);
+      return pa - pb;
+    });
+}
+export function regraCasa(r, descricao, conta) {
+  if (r.Conta && conta && normalize(r.Conta) !== normalize(conta)) return false;
+  if (r.Conta && !conta) return false; // regra de conta específica não vale p/ qualquer conta
+  const desc = normalize(descricao), valor = normalize(r.Padrao || r.Valor);
+  if (!valor) return false;
+  const op = normalize(r.Operador || 'contem').replace(/\s/g, '');
+  return op.includes('naocontem') ? !desc.includes(valor)
+    : op.includes('igual') ? desc === valor
+    : op.includes('comeca') ? desc.startsWith(valor)
+    : desc.includes(valor);
+}
+export function suggestCategory(descricao, state, conta) {
   const desc = normalize(descricao);
   if (!desc) return null;
-  for (const r of ((state && state.RegrasCategoria) || [])) {
-    if (r.Ativo !== undefined && !isActive(r.Ativo)) continue;
-    const valor = normalize(r.Padrao || r.Valor);
-    if (!valor) continue;
-    const op = normalize(r.Operador || 'contem');
-    const ok = op.includes('nao contem') ? !desc.includes(valor)
-      : op.includes('igual') ? desc === valor : desc.includes(valor);
-    if (ok) return { categoria: String(r.Categoria || ''), confianca: 0.95, motivo: 'regra cadastrada' };
+  for (const r of regrasOrdenadas(state)) {
+    if (regraCasa(r, descricao, conta))
+      return { categoria: String(r.Categoria || ''), confianca: 0.95, motivo: 'regra cadastrada' };
   }
   const historico = new Map();
   ((state && state.Lancamentos) || []).forEach(x => {
@@ -680,15 +739,15 @@ export function monthlySummary(state, ym) {
 export function goalProgress(meta, state, hojeISO) {
   const hoje = String(hojeISO || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const alvo = money(meta.ValorAlvo);
-  let atual = money(meta.ValorAtual || 0);
-  // aportes lançados com categoria/meta no nome contam se ValorAtual não foi usado
-  if (!atual && state) {
-    atual = money((state.Lancamentos || [])
-      .filter(x => isSettled(x.Status) && !isCancelled(x.Status) &&
-        (String(x.Observacoes || '').includes('META:' + meta.ID) ||
-         normalize(x.Categoria) === normalize('Meta: ' + (meta.Nome || ''))))
-      .reduce((s, x) => s + Math.abs(amount(x.Valor) || 0), 0));
-  }
+  // Aportes lançados (META:<id>, só a perna de saída) são a verdade histórica;
+  // ValorAtual pode ser saldo inicial manual. Vale o MAIOR dos dois: assim o
+  // 1º aporte na v3 não apaga aportes antigos da v2 (ValorAtual começava 0).
+  const somaAportes = state ? money((state.Lancamentos || [])
+    .filter(x => isSettled(x.Status) && !isCancelled(x.Status) && isSaida(x) &&
+      (String(x.Observacoes || '').includes('META:' + meta.ID) ||
+       normalize(x.Categoria) === normalize('Meta: ' + (meta.Nome || ''))))
+    .reduce((s, x) => s + Math.abs(amount(x.Valor) || 0), 0)) : 0;
+  const atual = Math.max(money(meta.ValorAtual || 0), somaAportes);
   const falta = Math.max(0, money(alvo - atual));
   const dataAlvo = String(meta.DataAlvo || '').slice(0, 10);
   let mesesRestantes = null, aporte = null;
@@ -720,12 +779,11 @@ export function installmentSchedule({ dataCompra, valorTotal, totalParcelas, dia
   const comp1 = competenciaFatura(dataCompra, diaFechamento) || localTodayISO().slice(0, 7);
   return Array.from({ length: n }, (_, i) => {
     const comp = addMonths(comp1, i);
-    const vencDia = Math.min(Math.min(31, Math.max(1, parseInt(diaVencimento, 10) || 10)), daysInMonth(comp));
     return {
       parcelaAtual: i + 1, totalParcelas: n,
       valorParcela: money(base + (i === n - 1 ? resto : 0)),
       competenciaFatura: comp,
-      vencimento: comp + '-' + String(vencDia).padStart(2, '0')
+      vencimento: vencimentoFatura(comp, diaFechamento, diaVencimento)
     };
   });
 }
@@ -738,9 +796,79 @@ export function installmentSchedule({ dataCompra, valorTotal, totalParcelas, dia
 const TIPO_FONTE = { debito: 'Conta', credito: 'Cartao' };
 export const rotuloTipoLimite = t => t === 'credito' ? 'crédito' : 'débito';
 function fontesDoTipo(state, orcamentoId, tipo) {
+  const vistas = new Set();
   return (state.OrcamentoFontes || []).filter(a =>
     String(a.OrcamentoID) === String(orcamentoId) &&
-    String(a.TipoFonte) === TIPO_FONTE[tipo] && isActive(a.Ativo));
+    String(a.TipoFonte) === TIPO_FONTE[tipo] && isActive(a.Ativo))
+    .filter(a => { // duplicada idêntica conta 1x (ver budgetSummary)
+      const k = [a.FonteID, money(a.Limite), normalize(a.NomeFonte)].join('|');
+      if (vistas.has(k)) return false;
+      vistas.add(k); return true;
+    });
+}
+
+/** Fonte que o formulário de orçamento edita: a ATIVA (nunca a inativa
+ * antiga — era ela que vinha preenchida e gerava a duplicação), com o
+ * limite mais recente se houver duplicadas da mesma conta/cartão. */
+export function fonteEditavel(state, orcamentoId, tipoFonte) {
+  const ativas = (state.OrcamentoFontes || []).filter(a =>
+    String(a.OrcamentoID) === String(orcamentoId) &&
+    String(a.TipoFonte) === tipoFonte && isActive(a.Ativo));
+  if (!ativas.length) return null;
+  const fonteId = String(ativas[0].FonteID || '');
+  const daMesma = ativas.filter(a => String(a.FonteID || '') === fonteId);
+  return daMesma[daMesma.length - 1]; // carga é por created_at: última = mais nova
+}
+
+/**
+ * Substitui as fontes débito/crédito de um orçamento SEM duplicar
+ * (bug 2026-12-16: editar criava fonte nova e preservava a ativa antiga,
+ * dobrando o limite a cada edição). Para a conta/cartão escolhidos:
+ * atualiza a fonte existente (ou insere se não houver), apaga duplicadas
+ * e inativas; fontes ativas de OUTRAS contas/cartões são preservadas.
+ * debito/credito: { fonteId, nome, limite } — limite 0 remove a fonte.
+ */
+export function substituirFontesOrcamento(state, { orcamentoId, debito, credito, idGen } = {}) {
+  const gen = idGen || genIdPadrao;
+  state.OrcamentoFontes = state.OrcamentoFontes || [];
+  const gravacoes = [], remocoes = [];
+  for (const [tipoFonte, spec] of [['Conta', debito], ['Cartao', credito]]) {
+    if (!spec) continue;
+    const limite = money(Math.max(0, amount(spec.limite) || 0));
+    if (limite > 0 && !spec.fonteId)
+      return { ok: false, erros: ['Selecione a ' + (tipoFonte === 'Conta' ? 'conta' : 'cartão') + ' da fonte.'] };
+    const existentes = state.OrcamentoFontes.filter(a =>
+      String(a.OrcamentoID) === String(orcamentoId) && String(a.TipoFonte) === tipoFonte);
+    const alvo = existentes.filter(a => String(a.FonteID || '') === String(spec.fonteId || ''));
+    const manter = limite > 0
+      ? (alvo.filter(a => isActive(a.Ativo)).pop() || alvo[alvo.length - 1] || null) : null;
+    if (limite > 0) {
+      if (manter) {
+        manter.Limite = limite; manter.Ativo = true;
+        if (spec.nome) manter.NomeFonte = spec.nome;
+        gravacoes.push({ colecao: 'OrcamentoFontes', op: 'update', item: manter });
+      } else {
+        const nova = { ID: gen(), OrcamentoID: orcamentoId, TipoFonte: tipoFonte,
+          FonteID: spec.fonteId, NomeFonte: spec.nome || '', Limite: limite, Ativo: true };
+        state.OrcamentoFontes.push(nova);
+        gravacoes.push({ colecao: 'OrcamentoFontes', op: 'insert', item: nova });
+      }
+    }
+    existentes.forEach(a => {
+      if (a === manter) return;
+      // apaga duplicadas da fonte escolhida e qualquer inativa do tipo;
+      // preserva ativa de outra conta/cartão
+      if (alvo.includes(a) || !isActive(a.Ativo)) remocoes.push(a);
+    });
+  }
+  if (remocoes.length) {
+    const ids = new Set(remocoes.map(a => String(a.ID)));
+    state.OrcamentoFontes = state.OrcamentoFontes.filter(a => !ids.has(String(a.ID)));
+  }
+  // gravações antes das remoções: se algo falhar no meio, sobra duplicada
+  // (visível e corrigível), nunca orçamento sem fonte.
+  return { ok: true, erros: [], alteracoes: [...gravacoes,
+    ...remocoes.map(a => ({ colecao: 'OrcamentoFontes', op: 'delete', item: a }))] };
 }
 function acharOrcamento(state, mes, id, categoria) {
   const doMes = (state.Orcamentos || []).filter(b => String(b.Mes || '').slice(0, 7) === mes);
@@ -763,6 +891,8 @@ export function previewTransferBudgetLimit(state, opts = {}) {
   if (!origem) erros.push('Não há orçamento de origem neste mês.');
   let destino = acharOrcamento(state, mes, opts.paraId, opts.paraCategoria);
   const novaCategoria = String(opts.novaCategoria || '').trim();
+  if (!destino && novaCategoria && acharOrcamento(state, mes, null, novaCategoria))
+    erros.push('Já existe orçamento de ' + novaCategoria + ' neste mês: escolha ele como destino.');
   const mesmo = origem && destino && String(origem.ID) === String(destino.ID);
   if (!destino && !novaCategoria) erros.push('Informe o orçamento de destino.');
   if (!destino && novaCategoria && tipo !== paraTipo)
@@ -813,14 +943,25 @@ export function transferBudgetLimit(state, opts = {}) {
   const alteracoes = [], historico = [];
   const origem = state.Orcamentos.find(b => String(b.ID) === prev.origem.ID);
   let restante = prev.valor;
-  fontesDoTipo(state, origem.ID, prev.tipo)
-    .slice().sort((a, b) => amount(b.Limite) - amount(a.Limite))
+  // Tira primeiro das fontes com DISPONÍVEL (não da maior): tirar da maior
+  // já usada deixava aquela fonte estourada mesmo com sobra na outra.
+  const resumoOrigem = budgetSummary(state, prev.mes).find(b => String(b.ID) === String(origem.ID));
+  const fontesOrigem = fontesDoTipo(state, origem.ID, prev.tipo);
+  const dispPorFonte = new Map();
+  if (resumoOrigem) {
+    const resumoTipo = resumoOrigem.Fontes.filter(f => f.TipoFonte === TIPO_FONTE[prev.tipo]);
+    fontesOrigem.forEach((f, i) => dispPorFonte.set(f, Math.max(0, amount(resumoTipo[i]?.Disponivel))));
+  }
+  fontesOrigem.slice()
+    .sort((a, b) => (dispPorFonte.get(b) || 0) - (dispPorFonte.get(a) || 0))
     .forEach(f => {
       if (restante <= 0) return;
-      const tira = Math.min(restante, Math.max(0, amount(f.Limite)));
+      const teto = dispPorFonte.has(f) ? dispPorFonte.get(f) : Math.max(0, amount(f.Limite));
+      const tira = Math.min(restante, teto, Math.max(0, amount(f.Limite)));
       if (tira > 0) { f.Limite = money(amount(f.Limite) - tira); restante = money(restante - tira);
         alteracoes.push({ colecao: 'OrcamentoFontes', op: 'update', item: f }); }
     });
+  if (restante > 0.009) return { ok: false, erros: ['Não consegui distribuir a transferência entre as fontes da origem.'] };
   let destino;
   if (prev.destino.novo) {
     destino = { ID: idGen(), Mes: prev.mes, Categoria: prev.destino.Categoria,
@@ -873,7 +1014,12 @@ export function addTransfer(state, { contaOrigem, contaDestino, valor, data, des
   const erros = [];
   if (amount(valor) < 0) erros.push('Valor não pode ser negativo.');
   if (!contaOrigem || !contaDestino) erros.push('Informe as contas de origem e destino.');
-  if (contaOrigem && contaOrigem === contaDestino) erros.push('As contas precisam ser diferentes.');
+  if (contaOrigem && contaDestino && normalize(contaOrigem) === normalize(contaDestino)) erros.push('As contas precisam ser diferentes.');
+  if ((state.Contas || []).length) {
+    const existe = nome => state.Contas.some(c => normalize(c.Nome) === normalize(nome));
+    if (contaOrigem && !existe(contaOrigem)) erros.push('Conta de origem não encontrada.');
+    if (contaDestino && !existe(contaDestino)) erros.push('Conta de destino não encontrada.');
+  }
   if (!(v > 0)) erros.push('Valor deve ser maior que zero.');
   if (!isValidDateStr(String(data || '').slice(0, 10))) erros.push('Data inválida.');
   if (erros.length) return { ok: false, erros };
@@ -897,6 +1043,8 @@ export function addTransfer(state, { contaOrigem, contaDestino, valor, data, des
 export function settleLancamento(state, id, dataISO) {
   const l = ((state && state.Lancamentos) || []).find(x => String(x.ID) === String(id));
   if (!l) return { ok: false, erros: ['Lançamento não encontrado.'] };
+  if (l.TransferenciaID) return { ok: false, erros: ['Este lançamento é perna de uma transferência: ela já nasce baixada.'] };
+  if (l.FaturaID) return { ok: false, erros: ['Este é pagamento de fatura: use Pagar/Estornar na tela Cartões.'] };
   if (isCancelled(l.Status)) return { ok: false, erros: ['Lançamento cancelado não pode ser baixado.'] };
   if (isSettled(l.Status)) return { ok: false, erros: ['Este lançamento já está baixado.'] };
   const data = String(dataISO || l.Data || '').slice(0, 10);
@@ -909,6 +1057,7 @@ export function unsettleLancamento(state, id) {
   const l = ((state && state.Lancamentos) || []).find(x => String(x.ID) === String(id));
   if (!l) return { ok: false, erros: ['Lançamento não encontrado.'] };
   if (l.FaturaID) return { ok: false, erros: ['Este é pagamento de fatura: use Estornar na tela Cartões.'] };
+  if (l.TransferenciaID) return { ok: false, erros: ['Este lançamento é perna de uma transferência: desfazer uma perna só quebraria os saldos. Exclua a transferência inteira se precisar.'] };
   if (!isSettled(l.Status)) return { ok: false, erros: ['Este lançamento não está baixado.'] };
   l.Status = 'Pendente'; l.DataEfetivacao = null;
   return { ok: true, erros: [], alteracoes: [{ colecao: 'Lancamentos', op: 'update', item: l }] };
@@ -927,12 +1076,16 @@ export function payInvoice(state, { faturaId, valor, data, conta, responsavel, i
   if (v > restante + 0.009) return { ok: false, erros: ['Valor maior que o restante da fatura (' +
     restante.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) + ').'] };
   if (!isValidDateStr(String(data || '').slice(0, 10))) return { ok: false, erros: ['Data do pagamento inválida.'] };
+  const contaPag = conta || f.ContaPagamento || '';
+  if (!contaPag) return { ok: false, erros: ['Selecione a conta de onde sai o pagamento da fatura.'] };
+  if ((state.Contas || []).length && !state.Contas.some(c => normalize(c.Nome) === normalize(contaPag)))
+    return { ok: false, erros: ['Conta de pagamento não encontrada.'] };
   const gen = idGen || (() => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
   const card = (state.Cartoes || []).find(c => String(c.ID) === String(f.CartaoID));
   const lanc = { ID: gen(), Data: data, Tipo: 'Saída',
     Descricao: 'Pagamento fatura ' + (card ? card.Nome : 'cartão') + ' ' + f.Competencia +
       (v < restante ? ' (parcial)' : ''),
-    Categoria: 'Pagamento de fatura de cartão', Conta: conta || f.ContaPagamento || '',
+    Categoria: 'Pagamento de fatura de cartão', Conta: contaPag,
     FormaPagamento: 'Débito', Valor: v, Status: 'Pago', DataEfetivacao: data,
     FaturaID: f.ID, Responsavel: responsavel || 'Familiar', ParcelaAtual: 1, TotalParcelas: 1 };
   (state.Lancamentos = state.Lancamentos || []).push(lanc);
@@ -952,6 +1105,8 @@ export function reverseInvoicePayment(state, faturaId) {
   if (!f) return { ok: false, erros: ['Fatura não encontrada.'] };
   const pagos = (state.Lancamentos || []).filter(l => String(l.FaturaID || '') === String(f.ID) &&
     isSettled(l.Status) && !isCancelled(l.Status));
+  if (!pagos.length && normalize(f.Status) !== 'paga')
+    return { ok: false, erros: ['Esta fatura não tem pagamento para estornar.'] };
   const soma = money(pagos.reduce((s, l) => s + Math.abs(amount(l.Valor) || 0), 0));
   const alteracoes = [];
   pagos.forEach(l => { l.Status = 'Cancelado';
@@ -960,53 +1115,249 @@ export function reverseInvoicePayment(state, faturaId) {
   alteracoes.push({ colecao: 'Faturas', op: 'update', item: f });
   return { ok: true, erros: [], estornado: soma, alteracoes };
 }
+const genIdPadrao = () => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+/** Soma das parcelas (não canceladas) de um cartão numa competência. */
+export function somaParcelasCompetencia(state, cartaoId, competencia) {
+  const comp = String(competencia || '').slice(0, 7);
+  return money((state.ComprasCartao || [])
+    .filter(x => String(x.CartaoID) === String(cartaoId) &&
+      String(x.CompetenciaFatura || '').slice(0, 7) === comp && !isCancelled(x.Status))
+    .reduce((sum, x) => sum + Math.abs(amount(x.ValorParcela) || 0), 0));
+}
+
+/**
+ * Reconstrói as faturas das competências afetadas a partir das compras
+ * (paridade rebuildInvoices_ da v2): ValorTotal = soma das parcelas +
+ * AjusteManual. Fatura Paga: com preservarPaga (edição/exclusão de compra)
+ * o total pago NÃO muda e o AjusteManual absorve a diferença (avisa via
+ * faturaPagaAfetada); sem preservar (compra nova) ela reabre como Parcial.
+ * Fatura sem compras e sem pagamento é removida; paga/parcial é preservada.
+ * Fatura Cancelada com compras novas reabre (não some com a compra dentro).
+ */
+export function ajustarFaturas(state, cartaoId, competencias, { idGen, preservarPaga = false } = {}) {
+  const gen = idGen || genIdPadrao;
+  const card = (state.Cartoes || []).find(c => String(c.ID) === String(cartaoId));
+  const alteracoes = [];
+  let faturaPagaAfetada = false;
+  state.Faturas = state.Faturas || [];
+  [...new Set((competencias || []).map(c => String(c || '').slice(0, 7)).filter(Boolean))].forEach(comp => {
+    const soma = somaParcelasCompetencia(state, cartaoId, comp);
+    let f = state.Faturas.find(x => String(x.CartaoID) === String(cartaoId) &&
+      String(x.Competencia || '').slice(0, 7) === comp);
+    if (!f) {
+      if (!(soma > 0)) return;
+      f = { ID: gen(), CartaoID: String(cartaoId), Competencia: comp, ValorTotal: soma,
+        Vencimento: vencimentoFatura(comp, card?.DiaFechamento, card?.DiaVencimento),
+        Status: 'Aberta', ContaPagamento: card?.ContaPagamento || '', AjusteManual: 0 };
+      state.Faturas.push(f);
+      alteracoes.push({ colecao: 'Faturas', op: 'insert', item: f });
+      return;
+    }
+    const pago = faturaPagaValor(state, f);
+    const eraPaga = normalize(f.Status) === 'paga';
+    if (eraPaga) faturaPagaAfetada = true;
+    if (!(soma > 0) && !eraPaga && !(pago > 0) && !amount(f.AjusteManual)) {
+      state.Faturas = state.Faturas.filter(x => x !== f);
+      alteracoes.push({ colecao: 'Faturas', op: 'delete', item: f });
+      return;
+    }
+    if (eraPaga && preservarPaga) {
+      f.AjusteManual = money(amount(f.ValorTotal) - soma); // total pago preservado
+    } else {
+      f.ValorTotal = money(soma + (amount(f.AjusteManual) || 0));
+      if (isCancelled(f.Status)) f.Status = 'Aberta';
+      if (eraPaga && faturaRestante(state, f) > 0) { f.Status = 'Parcial'; f.DataPagamento = null; }
+      else if (!eraPaga && pago > 0 && faturaRestante(state, f) <= 0 && f.ValorTotal > 0) f.Status = 'Paga';
+      else if (normalize(f.Status) === 'parcial' && !(pago > 0)) f.Status = 'Aberta';
+    }
+    if (!f.Vencimento && card) f.Vencimento = vencimentoFatura(comp, card.DiaFechamento, card.DiaVencimento);
+    alteracoes.push({ colecao: 'Faturas', op: 'update', item: f });
+  });
+  return { alteracoes, faturaPagaAfetada };
+}
+
+/** Reconstrói TODAS as faturas de um cartão (botão na tela Cartões). */
+export function rebuildFaturasCartao(state, cartaoId, { idGen } = {}) {
+  const comps = new Set([
+    ...(state.ComprasCartao || []).filter(x => String(x.CartaoID) === String(cartaoId))
+      .map(x => String(x.CompetenciaFatura || '').slice(0, 7)),
+    ...(state.Faturas || []).filter(f => String(f.CartaoID) === String(cartaoId))
+      .map(f => String(f.Competencia || '').slice(0, 7))]);
+  const r = ajustarFaturas(state, cartaoId, [...comps], { idGen, preservarPaga: true });
+  return { ok: true, erros: [], ...r };
+}
+
 export function buildCardPurchase(state, { cartaoId, descricao, categoria, dataCompra, valorTotal,
-    totalParcelas, responsavel, idGen } = {}) {
+    totalParcelas, responsavel, estabelecimento, chaveBase, idGen } = {}) {
   const card = (state.Cartoes || []).find(c => String(c.ID) === String(cartaoId));
   if (!card) return { ok: false, erros: ['Selecione o cartão.'] };
+  if (card.Ativo !== undefined && !isActive(card.Ativo))
+    return { ok: false, erros: ['O cartão selecionado está inativo.'] };
+  if (!String(descricao || '').trim()) return { ok: false, erros: ['Informe a descrição da compra.'] };
   if (amount(valorTotal) < 0) return { ok: false, erros: ['Valor não pode ser negativo.'] };
   const total = money(Math.abs(amount(valorTotal) || 0));
   if (!(total > 0)) return { ok: false, erros: ['Valor deve ser maior que zero.'] };
+  const nParcelas = parseInt(totalParcelas || 1, 10) || 1;
+  if (nParcelas < 1 || nParcelas > 48)
+    return { ok: false, erros: ['O total de parcelas deve estar entre 1 e 48.'] };
   if (!isValidDateStr(String(dataCompra || '').slice(0, 10))) return { ok: false, erros: ['Data da compra inválida.'] };
-  const gen = idGen || (() => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-  const chave = gen();
-  const rows = installmentSchedule({ dataCompra, valorTotal: total, totalParcelas,
+  const gen = idGen || genIdPadrao;
+  const chave = chaveBase || gen();
+  const rows = installmentSchedule({ dataCompra, valorTotal: total, totalParcelas: nParcelas,
     diaFechamento: card.DiaFechamento, diaVencimento: card.DiaVencimento }).map(p => ({
     ID: gen(), CartaoID: card.ID, Data: dataCompra, DataCompra: dataCompra,
-    Descricao: descricao || 'Compra no cartão', Categoria: categoria || '',
+    Descricao: String(descricao).trim(), Estabelecimento: estabelecimento || '',
+    Categoria: categoria || '',
     Valor: p.valorParcela, ValorTotal: total, ValorParcela: p.valorParcela,
     ParcelaAtual: p.parcelaAtual, TotalParcelas: p.totalParcelas,
     CompetenciaFatura: p.competenciaFatura, Status: 'Aberta',
-    ChaveImportacao: chave + '|parcela-' + p.parcelaAtual, Responsavel: responsavel || 'Familiar' }));
+    ChaveImportacao: chave + '|parcela-' + p.parcelaAtual,
+    Responsavel: responsavel || 'Familiar' }));
   rows.forEach(r => (state.ComprasCartao = state.ComprasCartao || []).push(r));
-  // garante fatura de cada competência
   const alteracoes = rows.map(r => ({ colecao: 'ComprasCartao', op: 'insert', item: r }));
-  [...new Set(rows.map(r => r.CompetenciaFatura))].forEach(comp => {
-    let f = (state.Faturas || []).find(x => String(x.CartaoID) === String(card.ID) &&
-      String(x.Competencia).slice(0, 7) === comp);
-    const somaComp = money(state.ComprasCartao
-      .filter(x => String(x.CartaoID) === String(card.ID) && String(x.CompetenciaFatura).slice(0, 7) === comp && !isCancelled(x.Status))
-      .reduce((s, x) => s + Math.abs(amount(x.ValorParcela) || 0), 0));
-    const delta = money(rows.filter(r => r.CompetenciaFatura === comp)
-      .reduce((s, r) => s + amount(r.ValorParcela), 0));
-    if (!f) {
-      const vencDia = Math.min(Number(card.DiaVencimento) || 10, daysInMonth(comp));
-      f = { ID: gen(), CartaoID: card.ID, Competencia: comp, ValorTotal: somaComp,
-        Vencimento: comp + '-' + String(vencDia).padStart(2, '0'), Status: 'Aberta',
-        ContaPagamento: card.ContaPagamento || '' };
-      state.Faturas.push(f);
-      alteracoes.push({ colecao: 'Faturas', op: 'insert', item: f });
-    } else {
-      // soma só o delta: parcial/paga não é cobrado de novo; paga reabre
-      f.ValorTotal = money(amount(f.ValorTotal) + delta);
-      if (normalize(f.Status) === 'paga') { f.Status = 'Parcial'; f.DataPagamento = null; }
-      alteracoes.push({ colecao: 'Faturas', op: 'update', item: f });
-    }
-  });
+  const aj = ajustarFaturas(state, card.ID, rows.map(r => r.CompetenciaFatura), { idGen: gen });
+  alteracoes.push(...aj.alteracoes);
   return { ok: true, erros: [], compras: rows, alteracoes };
 }
+
+/** Linhas da MESMA compra (cadeia de parcelas) de uma linha qualquer. */
+export function cadeiaCompra(state, compraId) {
+  const compra = (state.ComprasCartao || []).find(x => String(x.ID) === String(compraId));
+  if (!compra) return [];
+  const chave = compraChave(compra);
+  return (state.ComprasCartao || [])
+    .filter(x => String(x.CartaoID) === String(compra.CartaoID) && compraChave(x) === chave)
+    .slice().sort((a, b) => (parseInt(a.ParcelaAtual || 1, 10) || 1) - (parseInt(b.ParcelaAtual || 1, 10) || 1));
+}
+
+/**
+ * Edita a compra INTEIRA (paridade editarCompraCartao_ da v2): vale p/ todas
+ * as parcelas, recalcula ValorParcela/competências, cria/remove parcelas se
+ * o total de parcelas mudou e reconstrói as faturas afetadas. Antes a v3
+ * editava uma linha só e a fatura ficava com o valor antigo.
+ */
+export function editarCompraCartao(state, compraId, dados = {}, { idGen } = {}) {
+  const gen = idGen || genIdPadrao;
+  const cadeia = cadeiaCompra(state, compraId);
+  if (!cadeia.length) return { ok: false, erros: ['Compra não encontrada.'] };
+  const rep = cadeia[0];
+  const cartaoId = dados.cartaoId || rep.CartaoID;
+  const card = (state.Cartoes || []).find(c => String(c.ID) === String(cartaoId));
+  if (!card) return { ok: false, erros: ['Cartão da compra não encontrado.'] };
+  const descricao = String(dados.descricao ?? rep.Descricao ?? '').trim()
+    .replace(/\s*\(\d+\s*\/\s*\d+\)\s*$/, '');
+  if (!descricao) return { ok: false, erros: ['Informe a descrição da compra.'] };
+  const categoria = dados.categoria ?? rep.Categoria ?? '';
+  const dataCompra = String(dados.dataCompra ?? rep.DataCompra ?? rep.Data ?? '').slice(0, 10);
+  if (!isValidDateStr(dataCompra)) return { ok: false, erros: ['Data da compra inválida.'] };
+  if (amount(dados.valorTotal ?? rep.ValorTotal) < 0)
+    return { ok: false, erros: ['Valor não pode ser negativo.'] };
+  const valorTotal = money(Math.abs(amount(dados.valorTotal ?? rep.ValorTotal) || 0));
+  if (!(valorTotal > 0)) return { ok: false, erros: ['Informe um valor total maior que zero.'] };
+  const totalParcelas = parseInt(dados.totalParcelas ?? rep.TotalParcelas ?? 1, 10) || 1;
+  if (totalParcelas < 1 || totalParcelas > 48)
+    return { ok: false, erros: ['O total de parcelas deve estar entre 1 e 48.'] };
+  const status = dados.status ?? rep.Status ?? 'Aberta';
+  const competenciasAntes = cadeia.map(x => String(x.CompetenciaFatura || '').slice(0, 7));
+  const cartaoAntes = rep.CartaoID;
+  const schedule = installmentSchedule({ dataCompra, valorTotal, totalParcelas,
+    diaFechamento: card.DiaFechamento, diaVencimento: card.DiaVencimento });
+  const baseChave = String(rep.ChaveImportacao || '').replace(/\|parcela-\d+$/i, '');
+  const alteracoes = [];
+  const porParcela = new Map(cadeia.map(x => [parseInt(x.ParcelaAtual || 1, 10) || 1, x]));
+  schedule.forEach(p => {
+    let row = porParcela.get(p.parcelaAtual);
+    const campos = { CartaoID: card.ID, Data: dataCompra, DataCompra: dataCompra,
+      Descricao: descricao, Estabelecimento: dados.estabelecimento ?? rep.Estabelecimento ?? '',
+      Categoria: categoria, Valor: p.valorParcela, ValorTotal: valorTotal,
+      ValorParcela: p.valorParcela, ParcelaAtual: p.parcelaAtual,
+      TotalParcelas: totalParcelas, CompetenciaFatura: p.competenciaFatura,
+      Status: status, Responsavel: dados.responsavel ?? rep.Responsavel ?? 'Familiar' };
+    if (row) { Object.assign(row, campos);
+      alteracoes.push({ colecao: 'ComprasCartao', op: 'update', item: row }); }
+    else {
+      row = { ID: gen(), ...campos,
+        ChaveImportacao: (baseChave || gen()) + '|parcela-' + p.parcelaAtual };
+      state.ComprasCartao.push(row);
+      alteracoes.push({ colecao: 'ComprasCartao', op: 'insert', item: row });
+    }
+  });
+  cadeia.filter(x => (parseInt(x.ParcelaAtual || 1, 10) || 1) > totalParcelas).forEach(x => {
+    state.ComprasCartao = state.ComprasCartao.filter(y => y !== x);
+    alteracoes.push({ colecao: 'ComprasCartao', op: 'delete', item: x });
+  });
+  const comps = [...competenciasAntes, ...schedule.map(p => p.competenciaFatura)];
+  let faturaPagaAfetada = false;
+  if (String(cartaoAntes) !== String(card.ID)) {
+    const ajAntes = ajustarFaturas(state, cartaoAntes, competenciasAntes, { idGen: gen, preservarPaga: true });
+    alteracoes.push(...ajAntes.alteracoes); faturaPagaAfetada ||= ajAntes.faturaPagaAfetada;
+  }
+  const aj = ajustarFaturas(state, card.ID, comps, { idGen: gen, preservarPaga: true });
+  alteracoes.push(...aj.alteracoes); faturaPagaAfetada ||= aj.faturaPagaAfetada;
+  return { ok: true, erros: [], alteracoes, faturaPagaAfetada,
+    parcelas: totalParcelas };
+}
+
+/** Exclui a compra inteira (todas as parcelas) e reconstrói as faturas. */
+export function excluirCompraCartao(state, compraId, { idGen } = {}) {
+  const gen = idGen || genIdPadrao;
+  const cadeia = cadeiaCompra(state, compraId);
+  if (!cadeia.length) return { ok: false, erros: ['Compra não encontrada.'] };
+  const cartaoId = cadeia[0].CartaoID;
+  const comps = cadeia.map(x => String(x.CompetenciaFatura || '').slice(0, 7));
+  const ids = new Set(cadeia.map(x => String(x.ID)));
+  state.ComprasCartao = state.ComprasCartao.filter(x => !ids.has(String(x.ID)));
+  const alteracoes = cadeia.map(x => ({ colecao: 'ComprasCartao', op: 'delete', item: x }));
+  const aj = ajustarFaturas(state, cartaoId, comps, { idGen: gen, preservarPaga: true });
+  alteracoes.push(...aj.alteracoes);
+  return { ok: true, erros: [], alteracoes, faturaPagaAfetada: aj.faturaPagaAfetada,
+    parcelas: cadeia.length };
+}
+
+/**
+ * Lançamento de crédito <-> compra no cartão (paridade v2
+ * handleCardPurchaseForLaunch_): lançamento Saída com forma crédito +
+ * CartaoID gera/atualiza a cadeia vinculada (chave launch|<id>); tirar o
+ * crédito/cartão apaga a cadeia. Sem isto o gasto sumia do orçamento
+ * (espelho excluído, nenhuma compra) ou saía do saldo na hora.
+ */
+export function syncCompraDoLancamento(state, lanc, { idGen } = {}) {
+  const gen = idGen || genIdPadrao;
+  const vinculadas = (state.ComprasCartao || []).filter(p =>
+    String(p.ChaveImportacao || '').toLowerCase().startsWith('launch|' + String(lanc.ID).toLowerCase()));
+  const ehCredito = isSaida(lanc) && normalize(lanc.FormaPagamento).startsWith('credito') && !!lanc.CartaoID;
+  const alteracoes = [];
+  let faturaPagaAfetada = false;
+  if (!ehCredito) {
+    if (vinculadas.length) {
+      const r = excluirCompraCartao(state, vinculadas[0].ID, { idGen: gen });
+      alteracoes.push(...r.alteracoes); faturaPagaAfetada = r.faturaPagaAfetada;
+    }
+    return { ok: true, erros: [], alteracoes, faturaPagaAfetada };
+  }
+  const dados = { cartaoId: lanc.CartaoID, descricao: lanc.Descricao,
+    categoria: lanc.Categoria, dataCompra: String(lanc.Data || '').slice(0, 10),
+    valorTotal: lanc.Valor, totalParcelas: lanc.TotalParcelas || 1,
+    responsavel: lanc.Responsavel };
+  if (vinculadas.length) {
+    const r = editarCompraCartao(state, vinculadas[0].ID, dados, { idGen: gen });
+    if (!r.ok) return r;
+    alteracoes.push(...r.alteracoes); faturaPagaAfetada = r.faturaPagaAfetada;
+  } else {
+    const r = buildCardPurchase(state, { ...dados, chaveBase: 'launch|' + lanc.ID, idGen: gen });
+    if (!r.ok) return r;
+    alteracoes.push(...r.alteracoes);
+  }
+  return { ok: true, erros: [], alteracoes, faturaPagaAfetada };
+}
+export function comprasDoLancamento(state, lancId) {
+  return (state.ComprasCartao || []).filter(p =>
+    String(p.ChaveImportacao || '').toLowerCase().startsWith('launch|' + String(lancId).toLowerCase()));
+}
+
 export function statement(state, contaNome) {
-  const conta = (state.Contas || []).find(c => String(c.Nome) === String(contaNome));
+  const conta = (state.Contas || []).find(c => normalize(c.Nome) === normalize(contaNome));
   const transfers = state.Transferencias || [];
   // Igual à v2: a data do extrato é a da efetivação (baixa), com a data do
   // lançamento como reserva; transferência conta pela direção na conta
@@ -1014,7 +1365,7 @@ export function statement(state, contaNome) {
   const dataExtrato = x => String(x.DataEfetivacao || x.Data || '').slice(0, 10);
   let saldo = money(conta ? conta.SaldoInicial : 0);
   const movs = (state.Lancamentos || [])
-    .filter(x => String(x.Conta || '') === String(contaNome) && isSettled(x.Status) &&
+    .filter(x => normalize(x.Conta) === normalize(contaNome) && isSettled(x.Status) &&
       !isCancelled(x.Status) && !isCardMirror(x))
     .slice().sort((a, b) => dataExtrato(a).localeCompare(dataExtrato(b)));
   const linhas = movs.map(x => {
@@ -1022,8 +1373,9 @@ export function statement(state, contaNome) {
     let sinal, direcao = '';
     if (normalize(tipo).includes('transfer')) {
       const tr = transfers.find(t => String(t.ID) === String(x.TransferenciaID));
-      if (tr) { direcao = normalize(tr.ContaDestino) === normalize(contaNome) ? 'in' : 'out';
-        sinal = direcao === 'in' ? v : -v; }
+      if (tr) { direcao = normalize(tr.ContaDestino) === normalize(contaNome) ? 'in'
+          : normalize(tr.ContaOrigem) === normalize(contaNome) ? 'out' : '';
+        sinal = direcao === 'in' ? v : direcao === 'out' ? -v : 0; }
       else { direcao = ''; sinal = 0; }
     } else sinal = isEntrada(x) ? v : (isSaida(x) ? -v : 0);
     saldo = money(saldo + sinal);
@@ -1039,8 +1391,12 @@ export function statement(state, contaNome) {
 }
 export function generateRecurring(state, { deISO, ateISO, idGen } = {}) {
   const gen = idGen || (() => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-  const existe = new Set((state.Lancamentos || []).map(l =>
-    normalize(l.Descricao) + '|' + String(l.Vencimento || l.Data || '').slice(0, 7)));
+  const existe = new Set();
+  (state.Lancamentos || []).forEach(l => {
+    const d = String(l.Vencimento || l.Data || '').slice(0, 10);
+    existe.add(normalize(l.Descricao) + '|' + d.slice(0, 7));
+    existe.add(normalize(l.Descricao) + '|' + d);
+  });
   const marcadores = new Set((state.Lancamentos || []).map(l => {
     const m = String(l.Observacoes || '').match(/RECORRENTE:[^\s|]+/);
     return m ? m[0] : null;
@@ -1085,11 +1441,16 @@ export function detectRecurring(state) {
 export function aporteMeta(state, { metaId, valor, data, conta, responsavel, idGen } = {}) {
   const meta = (state.Metas || []).find(m => String(m.ID) === String(metaId));
   if (!meta) return { ok: false, erros: ['Meta não encontrada.'] };
+  if (meta.Ativo !== undefined && !isActive(meta.Ativo))
+    return { ok: false, erros: ['Esta meta está inativa.'] };
+  if (meta.Pausada === true || normalize(meta.Pausada) === 'true')
+    return { ok: false, erros: ['Esta meta está pausada. Retome-a antes de aportar.'] };
   if (amount(valor) < 0) return { ok: false, erros: ['Valor não pode ser negativo.'] };
   const v = money(Math.abs(amount(valor) || 0));
   if (!(v > 0)) return { ok: false, erros: ['Informe um valor de aporte maior que zero.'] };
   if (!isValidDateStr(String(data || '').slice(0, 10))) return { ok: false, erros: ['Data do aporte inválida.'] };
   const gen = idGen || (() => 'tmp-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+  const atualAntes = goalProgress(meta, state).atual; // antes do lançamento novo
   const lanc = { ID: gen(), Data: data, Tipo: 'Saída', Descricao: 'Aporte à meta ' + (meta.Nome || ''),
     Categoria: 'Aporte a meta', Conta: conta || meta.Conta || '', FormaPagamento: 'Transferência',
     Valor: v, Status: 'Pago', DataEfetivacao: data, Observacoes: 'META:' + meta.ID,
@@ -1103,7 +1464,7 @@ export function aporteMeta(state, { metaId, valor, data, conta, responsavel, idG
     state.Lancamentos.push(entrada);
     alteracoes.push({ colecao: 'Lancamentos', op: 'insert', item: entrada });
   }
-  meta.ValorAtual = money(amount(meta.ValorAtual) + v);
+  meta.ValorAtual = money(atualAntes + v); // inclui aportes legados
   alteracoes.push({ colecao: 'Metas', op: 'update', item: meta });
   return { ok: true, erros: [], alteracoes };
 }
@@ -1138,12 +1499,21 @@ export function diagnostico(state, ym) {
       ': fontes somam R$ ' + b.SomaFontes + ' ≠ total R$ ' + b.Limite + '.');
     if (!b.Fontes.length) problemas.push('Orçamento ' + b.Categoria + ' sem fontes (débito/crédito).');
   });
+  const fontesVistas = new Map();
+  (state.OrcamentoFontes || []).filter(a => isActive(a.Ativo)).forEach(a => {
+    const k = [a.OrcamentoID, a.TipoFonte, a.FonteID].join('|');
+    if (fontesVistas.has(k)) problemas.push('Fonte de orçamento duplicada: ' +
+      (a.NomeFonte || a.TipoFonte) + ' aparece mais de uma vez ativa no mesmo orçamento. ' +
+      'Edite o orçamento e salve para limpar, ou rode o SQL de limpeza.');
+    fontesVistas.set(k, true);
+  });
   const vistos = new Map();
   (state.Lancamentos || []).forEach(l => {
     if (l.TransferenciaID || normalize(l.Tipo).includes('transfer')) return;
     const k = String(l.Data).slice(0, 10) + '|' + normalize(l.Descricao) + '|' + money(l.Valor) +
       '|' + normalize(l.Tipo) + '|' + normalize(l.Conta);
-    if (vistos.has(k) && !isCancelled(l.Status)) problemas.push('Possível lançamento duplicado: ' +
+    if (isCancelled(l.Status)) return;
+    if (vistos.has(k)) problemas.push('Possível lançamento duplicado: ' +
       l.Descricao + ' em ' + String(l.Data).slice(0, 10) + ' (R$ ' + money(l.Valor) + ').');
     vistos.set(k, true);
   });
@@ -1153,7 +1523,7 @@ export function diagnostico(state, ym) {
       isValidDateStr(String(f.Vencimento || '').slice(0, 10)) &&
       String(f.Vencimento).slice(0, 10) < localTodayISO() && faturaRestante(state, f) > 0)
     .forEach(f => problemas.push('Fatura vencida e não paga: ' + f.Competencia +
-      ' (R$ ' + money(f.ValorTotal) + ').'));
+      ' (restam R$ ' + faturaRestante(state, f) + ').'));
   return problemas;
 }
 export function patrimonioSnapshot(state, ym, idGen) {
@@ -1235,7 +1605,7 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
   // delimitador — se as linhas casam esse formato, trata como texto puro.
   const linhasTexto = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
   const ehTextoColado = !temCabecalho && linhasTexto.length > 0 && linhasTexto.every(l =>
-    /^\s*\d{1,2}\/\d{1,2}\/\d{2,4}\s+.+?\s+-?R?\$?\s*[\d.,]+\s*$/.test(l));
+    /^\s*\d{1,2}\/\d{1,2}\/\d{2,4}\s+.+?\s+[+-]?R?\$?\s*[\d.,]+\s*$/.test(l));
   const corpo = temCabecalho ? rows.slice(1)
     : ehTextoColado ? linhasTexto.map(l => [l]) : rows;
   corpo.forEach((cols, i) => {
@@ -1254,7 +1624,7 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
       tipo = cols[2] || ''; desc = cols[3] || ''; valorRaw = cols[4]; forma = cols[5] || '';
     } else {
       // texto colado: dd/mm/aaaa descrição valor
-      const m = cols.join(' ').match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(.+?)\s+(-?R?\$?\s*[\d.,]+)\s*$/);
+      const m = cols.join(' ').match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(.+?)\s+([+-]?R?\$?\s*[\d.,]+)\s*$/);
       if (!m) { erros.push('Linha ' + (i + 1) + ' não reconhecida: ' + cols.join(' ').slice(0, 60)); return; }
       data = parseDataFlex(m[1]); desc = m[2]; valorRaw = m[3]; textoPuro = true;
     }
@@ -1263,8 +1633,9 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
       erros.push('Linha ' + (i + 1) + ' inválida (data/descrição/valor).'); return;
     }
     const nt = normalize(tipo), nf = normalize(forma), nd = normalize(desc);
+    const recebido = /recebid|deposito|salario/.test(nt);
     const negativo = /[-−–]/.test(String(valorRaw)) || v < 0 ||
-      /saida|debito|compra|pagamento|pix enviado|transferencia enviada|saque/.test(nt);
+      (!recebido && /saida|debito|compra|pagamento|pix enviado|transferencia enviada|saque/.test(nt));
     const entrada = !negativo && (/pix recebido|recebido|deposito|credito|salario/.test(nt) ||
       (v > 0 && !textoPuro) || (textoPuro && /^\+/.test(String(valorRaw).trim())));
     // Igual à v2: cartão/cofrinho/fatura não entram direto (evita duplicar).
@@ -1272,11 +1643,12 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
     if (nf.includes('cartao') || nf.includes('credito') || nt.includes('transferencia'))
       motivoRevisao = 'Cartão/transferência: revisar para não debitar o saldo da conta nem duplicar.';
     else if (/dinheiro guardado|cofrinho/.test(nt + ' ' + nd)) motivoRevisao = 'Movimentação de cofrinho: classifique como transferência para a conta Cofre.';
-    else if (/fatura picpay card/.test(nd)) motivoRevisao = 'Pagamento de fatura: não lançar como despesa se as compras já estiverem registradas.';
+    else if (/fatura picpay card|pagamento de fatura|pagamento fatura/.test(nd)) motivoRevisao = 'Pagamento de fatura: não lançar como despesa se as compras já estiverem registradas.';
+    else if (/dinheiro retirado|retirada.*cofrinho|resgate.*cofrinho/.test(nt + ' ' + nd)) motivoRevisao = 'Retirada de cofrinho: classifique como transferência da conta Cofre.';
     itens.push({ Data: data, Descricao: desc.trim(),
       Tipo: entrada ? 'Entrada' : 'Saída',
       Valor: money(Math.abs(v)),
-      Categoria: categoria || (suggestCategory(desc, state) || {}).categoria || '',
+      Categoria: categoria || (suggestCategory(desc, state, conta) || {}).categoria || '',
       Conta: conta, Status: 'Pago', DataEfetivacao: data,
       FormaPagamento: forma || 'Importação',
       Observacoes: [tipo, hora].filter(Boolean).join(' - '),
@@ -1332,17 +1704,11 @@ export function applyImport(state, preview, { responsavel, idGen, importacaoId }
     ({ colecao: 'Lancamentos', op: 'insert', item: l })) };
 }
 export function applyCategoryRules(state) {
-  const regras = ((state && state.RegrasCategoria) || [])
-    .filter(r => (r.Ativo === undefined || isActive(r.Ativo)) && normalize(r.Padrao || r.Valor));
+  const regras = regrasOrdenadas(state);
   let alterados = 0; const alteracoes = [];
   ((state && state.Lancamentos) || []).forEach(l => {
-    if (isCancelled(l.Status)) return;
-    const regra = regras.find(r => {
-      const padrao = normalize(r.Padrao || r.Valor), op = normalize(r.Operador || 'contem');
-      return op.includes('nao contem') ? !normalize(l.Descricao).includes(padrao)
-        : op.includes('igual') ? normalize(l.Descricao) === padrao
-        : normalize(l.Descricao).includes(padrao);
-    });
+    if (isCancelled(l.Status) || l.TransferenciaID || l.FaturaID) return;
+    const regra = regras.find(r => regraCasa(r, l.Descricao, l.Conta));
     if (regra && normalize(l.Categoria) !== normalize(regra.Categoria)) {
       l.Categoria = regra.Categoria; alterados++;
       alteracoes.push({ colecao: 'Lancamentos', op: 'update', item: l });
@@ -1360,7 +1726,7 @@ const DB_COLUMNS = {
   categorias: ['legacy_id','nome','tipo','categoria_pai','ativa'],
   lancamentos: ['legacy_id','criado_em','data','tipo','descricao','categoria','conta','forma_pagamento','valor','status','vencimento','competencia','responsavel','observacoes','parcela_atual','total_parcelas','anexo','cartao_id','data_efetivacao','transferencia_id','fatura_id','importacao_id'],
   cartoes: ['legacy_id','nome','emissor','titular','final_cartao','limite_total','disponivel_inicial','data_cadastro','dia_fechamento','dia_vencimento','conta_pagamento','ativo','responsavel'],
-  compras_cartao: ['legacy_id','cartao_id','data_compra','descricao','estabelecimento','categoria','valor_total','parcela_atual','total_parcelas','valor_parcela','competencia_fatura','origem','chave_importacao','criado_em','responsavel'],
+  compras_cartao: ['legacy_id','cartao_id','data_compra','descricao','estabelecimento','categoria','valor_total','parcela_atual','total_parcelas','valor_parcela','competencia_fatura','origem','chave_importacao','criado_em','responsavel','status'],
   faturas: ['legacy_id','cartao_id','competencia','vencimento','valor_total','status','data_pagamento','conta_pagamento','importacao_id','ajuste_manual'],
   orcamentos: ['legacy_id','mes','categoria','limite','responsavel','criado_em'],
   orcamento_fontes: ['legacy_id','orcamento_id','tipo_fonte','fonte_id','nome_fonte','limite','ativo','data_inicio','data_fim','criado_em'],
@@ -1368,7 +1734,7 @@ const DB_COLUMNS = {
   orcamento_historico: ['legacy_id','orcamento_id','data_alteracao','usuario','valor_total_anterior','valor_total_novo','distribuicao_anterior_json','distribuicao_nova_json'],
   transferencias: ['legacy_id','data','conta_origem','conta_destino','valor','descricao','responsavel','lancamento_origem_id','lancamento_destino_id','origem'],
   recorrentes: ['legacy_id','descricao','tipo','categoria','conta','cartao_id','forma_pagamento','valor','dia_vencimento','frequencia','data_inicio','data_fim','total_parcelas','parcelas_restantes','prioridade','ativo','responsavel','criado_em'],
-  metas: ['legacy_id','nome','tipo','valor_alvo','valor_atual','data_alvo','ativo','pausada','responsavel','criado_em'],
+  metas: ['legacy_id','nome','tipo','valor_alvo','valor_atual','data_alvo','ativo','pausada','responsavel','criado_em','conta'],
   regras_categoria: ['legacy_id','nome','campo','operador','valor','categoria','conta','prioridade','ativo','criado_em'],
   patrimonio_historico: ['legacy_id','mes','saldo_total','criado_em'],
   configuracoes: ['legacy_id','chave','valor'],
@@ -1398,7 +1764,9 @@ export function sanitizeRowForDb(table, row) {
       const d = v ? new Date(v) : null;
       v = d && isFinite(d.getTime()) ? d.toISOString() : null;
     } else if (DB_BOOLS.has(k)) {
-      v = v == null ? true : (v === true || ['true','sim','1','ativo'].includes(normalize(v)));
+      // pausada vazia = NÃO pausada (antes virava true e pausava a meta sozinha)
+      v = v == null ? k !== 'pausada'
+        : (v === true || ['true','sim','1','ativo'].includes(normalize(v)));
     } else if (DB_JSON.has(k) && typeof v === 'string') {
       try { v = JSON.parse(v); } catch { v = null; }
     } else if (DB_MONEY.has(k) && !(['regras_categoria','configuracoes'].includes(table) && k === 'valor')) {
@@ -1479,6 +1847,10 @@ export function rowToItem(row, col = '') {
   }
   item.ID = row.legacy_id || row.id;
   if (row.data_compra && !item.Data) item.Data = row.data_compra;
+  if (col === 'ComprasCartao') {
+    if (item.Valor == null && item.ValorParcela != null) item.Valor = item.ValorParcela;
+    if (!item.Status) item.Status = 'Aberta'; // linhas antigas sem status
+  }
   return item;
 }
 
@@ -1545,7 +1917,7 @@ export function filterComprasCartao(list, f = {}, cartoes = []) {
     if (f.cartaoId && String(x.CartaoID) !== String(f.cartaoId)) return false;
     if (f.competencia && String(x.CompetenciaFatura || '').slice(0, 7) !== f.competencia) return false;
     return igualFiltro(x.Categoria, f.categoria) && igualFiltro(x.Responsavel, f.responsavel) &&
-      igualFiltro(x.Status, f.status) && faixaValor(compraValorTotal(x), f.valorMin, f.valorMax) &&
+      igualFiltro(x.Status || 'Aberta', f.status) && faixaValor(compraValorTotal(x), f.valorMin, f.valorMax) &&
       (!q || normalize([x.Descricao, x.Estabelecimento, x.Categoria, x.Responsavel, nomeCartao(x.CartaoID)].join(' ')).includes(q));
   });
   return ordenarLista(out, f.ordem, x => x.DataCompra || x.Data, compraValorTotal);

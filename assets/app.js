@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
@@ -82,6 +82,14 @@ async function lerArquivoTexto(file){
   catch { return new TextDecoder('windows-1252').decode(buf); }
 }
 function getSession(){ try { return JSON.parse(lsGet(LS.session) || 'null'); } catch { return null; } }
+function assertConfigSegura(cfg){
+  if (!cfg) throw new Error('Supabase não configurado neste aparelho.');
+  if (chaveEhServiceRole(cfg.anonKey))
+    throw new Error('Configuração recusada: nunca use a service_role/secret no app. Use a anon/publishable key.');
+  const url = String(cfg.url || '');
+  if (!/^https:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)([:/]|$)/i.test(url))
+    throw new Error('Configuração recusada: a URL do Supabase precisa ser https.');
+}
 
 // ---------- demo (dados FICTÍCIOS) ----------
 function demoData(){
@@ -122,7 +130,7 @@ function saveDemo(){ lsSet(LS.demo, JSON.stringify(state)); }
 // ---------- Supabase REST ----------
 async function sbFetch(path, opts={}, tentouRefresh=false){
   const cfg = getConfig(); const ses = getSession();
-  if (!cfg) throw new Error('Supabase não configurado neste aparelho.');
+  assertConfigSegura(cfg);
   let res;
   try {
     res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + path, { ...opts, headers:{ apikey:cfg.anonKey, Authorization:'Bearer '+(ses?.access_token||cfg.anonKey), 'Content-Type':'application/json', ...(opts.headers||{}) } });
@@ -140,7 +148,7 @@ async function sbFetch(path, opts={}, tentouRefresh=false){
   const txt = await res.text(); return txt ? JSON.parse(txt) : null;
 }
 async function sbLogin(email, password){
-  const cfg = getConfig();
+  const cfg = getConfig(); assertConfigSegura(cfg);
   const res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=password', {
     method:'POST', headers:{ apikey:cfg.anonKey, 'Content-Type':'application/json' },
     body: JSON.stringify({ email, password }) });
@@ -154,6 +162,7 @@ async function sbRefreshIfNeeded(){
   refreshPromise = (async () => {
   const ses = getSession(); const cfg = getConfig();
   if (!ses?.refresh_token || !cfg || Date.now() < (ses.expires_at||0) - 60000) return;
+  assertConfigSegura(cfg);
   const res = await fetchComTimeout(cfg.url.replace(/\/$/,'') + '/auth/v1/token?grant_type=refresh_token', {
     method:'POST', headers:{ apikey:cfg.anonKey, 'Content-Type':'application/json' }, body: JSON.stringify({ refresh_token: ses.refresh_token }) });
   const j = await res.json().catch(()=>({}));
@@ -181,14 +190,20 @@ function itemToRow(item, col){
 }
 async function descobrirHousehold(){
   const cfg = getConfig();
-  if (cfg?.householdId) return cfg.householdId;
   const membros = await sbFetch('/rest/v1/household_members?select=household_id');
   if (!membros?.length)
     throw new Error('Seu login ainda não está ligado à família. Rode o bloco de setup no Supabase.');
-  if (membros.length !== 1)
+  const ids = membros.map(m => m.household_id);
+  // Household salvo no aparelho só vale se ESTE login for membro dele
+  // (trocar de login no mesmo celular não pode gravar na família antiga).
+  const escolhido = cfg?.householdId && ids.includes(cfg.householdId) ? cfg.householdId
+    : ids.length === 1 ? ids[0] : null;
+  if (!escolhido)
     throw new Error('Seu login pertence a mais de uma família. Informe o Household ID em Administração > Configurar Supabase.');
-  if (cfg) { cfg.householdId = membros[0].household_id; lsSet(LS.config, JSON.stringify(cfg)); }
-  return membros[0].household_id;
+  if (cfg && cfg.householdId !== escolhido) {
+    cfg.householdId = escolhido; lsSet(LS.config, JSON.stringify(cfg));
+  }
+  return escolhido;
 }
 async function sbLoadAll(){
   if (carregandoDados) return;
@@ -269,19 +284,37 @@ function loadCache(){
   return false;
 }
 // CRUD otimista com rollback
+let avisouColunaNova = false;
+async function sbWriteComFallback(path, opts){
+  try { return await sbFetch(path, opts); }
+  catch(e) {
+    // Banco ainda sem compras_cartao.status / metas.conta (SQL da auditoria
+    // 2026-12-16 não rodado): grava sem essas colunas e avisa, em vez de
+    // travar a compra/meta. Depois do SQL, passa a persistir normalmente.
+    if (!/status|conta/.test(e.message || '') ||
+        !/column|schema cache/.test(e.message || '')) throw e;
+    const corpo = JSON.parse(opts.body || '{}');
+    if (!('status' in corpo) && !('conta' in corpo)) throw e;
+    delete corpo.status; delete corpo.conta;
+    const rows = await sbFetch(path, { ...opts, body: JSON.stringify(corpo) });
+    if (!avisouColunaNova){ avisouColunaNova = true;
+      toast('Gravado, mas o banco ainda não tem as colunas novas (status da compra/conta da meta). Rode supabase/correcao-auditoria-2026-12-16.sql no Supabase.', true); }
+    return rows;
+  }
+}
 async function persist(col, item, op){
   if (mode === 'demo'){ saveDemo(); return; }
   await sbRefreshIfNeeded();
   const table = TABLES[col];
   if (op === 'insert'){
     if (!item._household && !getConfig()?.householdId) item._household = await descobrirHousehold();
-    const rows = await sbFetch(`/rest/v1/${table}`, { method:'POST', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
+    const rows = await sbWriteComFallback(`/rest/v1/${table}`, { method:'POST', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
     if (!rows?.length) throw new Error('O banco não confirmou a gravação. Atualize e confira antes de repetir.');
     item._uuid = rows[0].id; item._household = rows[0].household_id; item._updated = rows[0].updated_at || null;
   } else if (op === 'update'){
     if (!item._uuid) throw new Error('Registro sem id do servidor.');
     const filtroVersao = item._updated ? `&updated_at=eq.${encodeURIComponent(item._updated)}` : '';
-    const rows = await sbFetch(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}${filtroVersao}`, { method:'PATCH', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
+    const rows = await sbWriteComFallback(`/rest/v1/${table}?id=eq.${encodeURIComponent(item._uuid)}${filtroVersao}`, { method:'PATCH', headers:{ Prefer:'return=representation' }, body: JSON.stringify(itemToRow(item, col)) });
     if (!rows?.length) throw new Error('Este registro mudou ou foi excluído em outro aparelho. Atualize a tela e tente de novo.');
     item._updated = rows[0].updated_at || item._updated;
   } else if (op === 'delete'){
@@ -296,8 +329,11 @@ async function mutate(col, op, item, apply){
   const snapshot = JSON.stringify(state[col]);
   apply(); render();
   try { await persist(col, item, op); toast(op==='delete' ? 'Excluído.' : 'Salvo.'); }
-  catch(e){ state[col] = JSON.parse(snapshot); render();
-    toast('Erro ao salvar (alteração desfeita): ' + e.message, true); throw e; }
+  catch(e){
+    if (mode === 'supabase'){ try { await sbLoadAll(); } catch { state[col] = JSON.parse(snapshot); } }
+    else state[col] = JSON.parse(snapshot);
+    render();
+    toast('Erro ao salvar (confira os dados recarregados): ' + e.message, true); throw e; }
 }
 
 async function mutateMany(alteracoes, msg){
@@ -369,7 +405,7 @@ function render(){
   if (!views[view]) view = 'dashboard';
   $app.innerHTML = `
   <header class="topbar">
-    <button class="hamburger" data-act="toggle-menu" aria-label="Abrir menu">☰</button>
+    <button class="hamburger" data-act="toggle-menu" aria-label="Abrir menu" aria-expanded="${sidebarOpen}">☰</button>
     <div class="brand">NOSSO FINANCEIRO<small>GESTÃO FINANCEIRA FAMILIAR</small></div>
     <div class="spacer"></div>
     <span class="top-note">${mode==='demo' ? 'MODO DEMO — dados fictícios' : esc(userEmail || 'conectado')}</span>
@@ -421,7 +457,7 @@ function renderGate(){
     try { await sbLogin(f.get('email'), f.get('password'));
       await sbLoadAll();
       mode='supabase'; lsSet(LS.mode, mode); render(); toast('Conectado.'); }
-    catch(err){ lsDel(LS.session); lsDel(LS.mode); mode=''; render(); toast(err.message, true); }
+    catch(err){ lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache); mode=''; state=emptyState(); render(); toast(err.message, true); }
   });
 }
 
@@ -429,7 +465,7 @@ function renderGate(){
 function vInicio(){
   const s = safe(()=>summary(state, month), {});
   const balances = safe(()=>accountBalances(state), []);
-  const saldo = balances.reduce((a,b)=>a+amount(b.SaldoAtual),0);
+  const saldo = balances.filter(c=>c.Ativa).reduce((a,b)=>a+amount(b.SaldoAtual),0);
   const budgets = safe(()=>budgetSummary(state, month), []);
   const alerts = safe(()=>budgetAlerts(state, month, todayISO()), []);
   const plan = safe(()=>paymentPlan(state, todayISO(), 30), []).slice(0,6);
@@ -558,7 +594,8 @@ function vLancamentos(){
   ${list.length ? list.map(l=>`<div class="row"><div><div class="t">${esc(l.Descricao||'(sem descrição)')}</div>
       <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · ${esc(l.FormaPagamento||'')}${l.Responsavel?' · '+esc(l.Responsavel):''} · <span class="chip">${esc(l.Status||'')}</span>${l.Vencimento?' · vence '+fmtDate(l.Vencimento):''}</div></div>
     <div class="amt ${l.Tipo==='Entrada'?'pos':l.Tipo==='Saída'?'neg':''}">${l.Tipo==='Saída'?'−':l.Tipo==='Entrada'?'+':''}${fmt(l.Valor)}
-      <div>${['Pendente','A pagar','A receber'].includes(l.Status)
+      <div>${l.TransferenciaID || l.FaturaID ? ''
+        : ['Pendente','A pagar','A receber'].includes(l.Status)
         ? `<button class="btn small" data-settle="${esc(l.ID)}">Baixar</button>`
         : ['Pago','Recebido'].includes(l.Status)
           ? `<button class="btn small ghost" data-unsettle="${esc(l.ID)}">Desfazer baixa</button>` : ''}
@@ -586,7 +623,12 @@ function vOrcamentos(){
     <button class="btn small ghost" data-del="Orcamentos:${esc(o.ID)}">Excluir</button></div></div>`).join('')}
   </section>
   ${(state.OrcamentoHistorico||[]).length ? `<section class="card"><h2>Histórico de transferências de limite</h2>
-  ${state.OrcamentoHistorico.slice().sort((a,b)=>String(b.DataAlteracao).localeCompare(String(a.DataAlteracao))).slice(0,10).map(h=>{
+  ${state.OrcamentoHistorico.slice().sort((a,b)=>String(b.DataAlteracao).localeCompare(String(a.DataAlteracao)))
+    .filter((h,i,arr)=>{ const d = typeof h.DistribuicaoNovaJson === 'string' ? safe(()=>JSON.parse(h.DistribuicaoNovaJson),{}) : (h.DistribuicaoNovaJson||{});
+      const k = [h.DataAlteracao,d.de,d.para,d.valor,d.tipo].join('|');
+      return arr.findIndex(x=>{ const dd = typeof x.DistribuicaoNovaJson === 'string' ? safe(()=>JSON.parse(x.DistribuicaoNovaJson),{}) : (x.DistribuicaoNovaJson||{});
+        return [x.DataAlteracao,dd.de,dd.para,dd.valor,dd.tipo].join('|') === k; }) === i; })
+    .slice(0,10).map(h=>{
     const d = typeof h.DistribuicaoNovaJson === 'string' ? safe(()=>JSON.parse(h.DistribuicaoNovaJson),{}) : (h.DistribuicaoNovaJson||{});
     return `<div class="row"><div><div class="t">${esc(d.de||'')} → ${esc(d.para||'')} · ${esc(rotuloTipoLimite(d.tipo))}${d.paraTipo && d.paraTipo!==d.tipo ? ' → '+esc(rotuloTipoLimite(d.paraTipo)) : ''}</div>
     <div class="s">${fmtDate(String(h.DataAlteracao||'').slice(0,10))}${d.motivo?' · '+esc(d.motivo):''} · limite ${fmt(h.ValorTotalAnterior)} → ${fmt(h.ValorTotalNovo)}</div></div>
@@ -635,19 +677,21 @@ function vCartao(){
     </div>${bar(pct, c.Excedido)}
     ${c.proximaFatura ? `<p class="muted">Próxima fatura (${fmtMonth(c.proximaFatura.Competencia)}): <strong>${fmt(c.proximaFatura.ValorTotal)}</strong> · vence ${fmtDate(c.proximaFatura.Vencimento)} · ${esc(c.proximaFatura.Status||'')}</p>` : '<p class="muted">Sem fatura aberta.</p>'}
     <div><button class="btn small ghost" data-edit="Cartoes:${esc(c.ID)}">Editar cartão</button>
+    <button class="btn small ghost" data-rebuild-faturas="${esc(c.ID)}">Reconstruir faturas</button>
     <button class="btn small ghost" data-del="Cartoes:${esc(c.ID)}">Excluir cartão</button></div>
     <h3 style="margin-top:16px">Faturas</h3>
-    ${faturas.length ? faturas.map(f=>`<div class="row"><div><div class="t">${fmtMonth(f.Competencia)}</div><div class="s">vence ${fmtDate(f.Vencimento)} · ${esc(f.Status||'')}</div></div>
+    ${faturas.length ? faturas.map(f=>`<div class="row"><div><div class="t">${fmtMonth(f.Competencia)}</div><div class="s">vence ${fmtDate(f.Vencimento)} · ${esc(f.Status||'')}${faturaPagaValor(state,f) > 0 && String(f.Status)!=='Paga' ? ' · já pago ' + fmt(faturaPagaValor(state,f)) + ' · restam ' + fmt(faturaRestante(state,f)) : ''}</div></div>
       <div class="amt">${fmt(f.ValorTotal)}<div>
       <button class="btn small ghost" data-fatura-detalhe="${esc(f.ID)}">Detalhe</button>
       <button class="btn small ghost" data-edit="Faturas:${esc(f.ID)}">Editar</button>
       ${String(f.Status)!=='Paga' ? `<button class="btn small" data-pay-fatura="${esc(f.ID)}">Pagar</button>
-      <button class="btn small ghost" data-pay-parcial="${esc(f.ID)}">Parcial</button>`
+      <button class="btn small ghost" data-pay-parcial="${esc(f.ID)}">Parcial</button>
+      ${faturaPagaValor(state,f) > 0 ? `<button class="btn small ghost" data-estornar-fatura="${esc(f.ID)}">Estornar pagamento</button>` : ''}`
       : `<button class="btn small ghost" data-estornar-fatura="${esc(f.ID)}">Estornar</button>`}
       </div></div></div>`).join('') : '<p class="empty">Nenhuma fatura.</p>'}
     <h3 style="margin-top:16px">Compras</h3>
     ${compras.length ? compras.map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div>
-      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')}${x.Estabelecimento?' · '+esc(x.Estabelecimento):''} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} de ${fmt(compraValorTotal(x))} (fora do orçamento)` : 'à vista (entra no orçamento)'}${x.CompetenciaFatura?' · fatura '+fmtMonth(String(x.CompetenciaFatura).slice(0,7)):''}${x.Responsavel?' · '+esc(x.Responsavel):''} · ${esc(x.Status||'')}</div></div>
+      <div class="s">${fmtDate(x.DataCompra || x.Data)} · ${esc(x.Categoria||'—')}${x.Estabelecimento?' · '+esc(x.Estabelecimento):''} · ${amount(x.TotalParcelas)>1 ? `parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} de ${fmt(compraValorTotal(x))} (fora do orçamento)` : 'à vista (entra no orçamento)'}${x.CompetenciaFatura?' · fatura '+fmtMonth(String(x.CompetenciaFatura).slice(0,7)):''}${x.Responsavel?' · '+esc(x.Responsavel):''} · ${esc(x.Status||'Aberta')}</div></div>
       <div class="amt">${fmt(x.ValorParcela ?? x.Valor)}<div><button class="btn small ghost" data-edit="ComprasCartao:${esc(x.ID)}">Editar</button>
       <button class="btn small ghost" data-del="ComprasCartao:${esc(x.ID)}">Excluir</button></div></div></div>`).join('') : `<p class="empty">${filtroAtivo(cf, CF_VAZIO) ? 'Nenhuma compra neste cartão com esses filtros.' : 'Nenhuma compra.'}</p>`}
     </section>`;}).join('') : '<section class="card"><p class="empty">Nenhum cartão cadastrado.</p></section>'}`;
@@ -738,6 +782,9 @@ function vRelatorios(){
   const ms = safe(()=>monthlySummary(state, month), {});
   const filtrados = state.Lancamentos.filter(l =>
     String(l.Data||'').slice(0,7) === month &&
+    ['Pago','Recebido','Efetuado'].includes(l.Status) &&
+    !l.TransferenciaID && !String(l.Tipo||'').toLowerCase().includes('transfer') &&
+    !(normalize(l.FormaPagamento).startsWith('credito') && l.CartaoID) &&
     (!repCategoria || l.Categoria === repCategoria) &&
     (!repConta || l.Conta === repConta) &&
     (!repCartao || String(l.CartaoID||'') === String(repCartao)));
@@ -753,15 +800,18 @@ function vRelatorios(){
     <div class="frow">
     <label>Conta<select id="rep-conta"><option value="">Todas</option>${optionsHTML(contas(),repConta)}</select></label>
     <label>Cartão<select id="rep-cartao"><option value="">Todos</option>${optionsHTML(cartoesOpts(),repCartao)}</select></label></div>
-    ${filtroAtivo ? `<p class="muted">Com os filtros: ${filtrados.length} lançamento(s) · entradas <strong class="pos">${fmt(fEntradas)}</strong> · saídas <strong class="neg">${fmt(fSaidas)}</strong> · resultado <strong>${fmt(fEntradas-fSaidas)}</strong></p>` : ''}
+    ${filtroAtivo ? `<p class="muted">Com os filtros (só liquidados, sem transferências): ${filtrados.length} lançamento(s) · entradas <strong class="pos">${fmt(fEntradas)}</strong> · saídas <strong class="neg">${fmt(fSaidas)}</strong> · resultado <strong>${fmt(fEntradas-fSaidas)}</strong></p>` : ''}
     ${repTipo==='porCategoria' ? `<h3>Gastos por categoria</h3>${Object.entries(safe(()=>gastoPorCategoriaMes(state, month),{}))
       .filter(([c])=>!repCategoria || c===repCategoria).sort((a,b)=>amount(b[1])-amount(a[1]))
       .map(([c,v])=>`<div class="row"><span>${esc(c)}</span><span class="amt">${fmt(v)}</span></div>`).join('') || '<p class="empty">Sem gastos no mês.</p>'}` : ''}
     ${repTipo==='porCartao' ? `<h3>Faturas por cartão</h3>${state.Faturas
       .filter(f=>String(f.Competencia).slice(0,7)===month && (!repCartao || String(f.CartaoID)===String(repCartao)))
       .map(f=>`<div class="row"><span>${esc(state.Cartoes.find(c=>String(c.ID)===String(f.CartaoID))?.Nome||'Cartão')} · ${fmtMonth(f.Competencia)} · ${esc(f.Status||'')}</span><span class="amt">${fmt(f.ValorTotal)}</span></div>`).join('') || '<p class="empty">Nenhuma fatura no mês.</p>'}` : ''}
-    ${repTipo==='parcelas' ? `<h3>Parcelas restantes</h3>${state.ComprasCartao
-      .filter(x=>amount(x.TotalParcelas)>1 && (!repCartao || String(x.CartaoID)===String(repCartao)) && (!repCategoria || x.Categoria===repCategoria))
+    ${repTipo==='parcelas' ? `<h3>Parcelas restantes (de ${fmtMonth(month)} em diante)</h3>${state.ComprasCartao
+      .filter(x=>amount(x.TotalParcelas)>1 && x.Status!=='Cancelada' &&
+        String(x.CompetenciaFatura||'').slice(0,7) >= month &&
+        (!repCartao || String(x.CartaoID)===String(repCartao)) && (!repCategoria || x.Categoria===repCategoria))
+      .sort((a,b)=>String(a.CompetenciaFatura).localeCompare(String(b.CompetenciaFatura)))
       .map(x=>`<div class="row"><div><div class="t">${esc(x.Descricao||'Compra')}</div><div class="s">parcela ${esc(x.ParcelaAtual||1)}/${esc(x.TotalParcelas)} · competência ${esc(x.CompetenciaFatura||'')}</div></div><span class="amt">${fmt(x.ValorParcela ?? x.Valor)}</span></div>`).join('') || '<p class="empty">Nenhuma compra parcelada.</p>'}` : ''}
   </section>
   <section class="card"><h2>Insights</h2>
@@ -864,13 +914,12 @@ function vExtratos(){
     const diasComMov = Object.keys(porDia).sort();
     extratoDiaAberto = porDia[hoje] ? hoje : (diasComMov[diasComMov.length - 1] || '');
   }
-  const saldoFimMes = (() => {
-    const ate = linhas.filter(l => l.Data && l.Data <= month + '-31');
-    return ate.length ? ate[ate.length - 1].SaldoApos : (st ? st.saldoInicial : 0);
-  })();
+  const saldoFimMes = st ? money(st.saldoInicial + linhas
+    .filter(l => !l.Data || l.Data <= month + '-31')
+    .reduce((a,l)=>a+amount(l.Valor),0)) : 0;
   const txHTML = l => {
     const tipo = String(l.Tipo || '');
-    const transf = tipo.toLowerCase().includes('transfer');
+    const transf = tipo.toLowerCase().includes('transfer') || !!l.TransferenciaID;
     const cls = tipo === 'Entrada' ? 'tx-entry' : tipo === 'Saída' ? 'tx-exit'
       : (l.DirecaoTransferencia === 'in' ? 'tx-transfer-in' : 'tx-transfer-out');
     const rotulo = transf ? (l.DirecaoTransferencia === 'in' ? 'Transferência recebida' : 'Transferência enviada') : tipo;
@@ -1099,7 +1148,7 @@ function previewImport(file){
       return `<tr><td>${esc(aba)}</td><td>${arr.length}</td><td>${soma ? fmt(soma) : '—'}</td></tr>`;
     }).join('');
     importPreview = `<p><strong>Prévia: ${total} registro(s)</strong> — nada gravado ainda.</p>
-      <table><thead><tr><th>Aba</th><th>Registros</th><th>Total (Valor)</th></tr></thead><tbody>${rows}</tbody></table>
+      <div style="overflow-x:auto"><table><thead><tr><th>Aba</th><th>Registros</th><th>Total (Valor)</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${conv.ignoradas.length ? `<p class="muted">Abas ignoradas (não importadas): ${conv.ignoradas.map(esc).join(', ')}.</p>` : ''}
       ${conv.avisos.slice(0, 20).map(a => `<p class="warn">⚠ ${esc(a)}</p>`).join('')}
       ${conv.avisos.length > 20 ? `<p class="muted">…e mais ${conv.avisos.length - 20} aviso(s).</p>` : ''}
@@ -1168,10 +1217,10 @@ async function confirmarImportacaoPlanilha(){
     const gravados = relatorio.filter(r => r.ok).reduce((s, r) => s + r.n, 0);
     importPreview = `<p><strong>${falhas.length ? 'Importação parcial' : '✓ Importação concluída'}:
       ${gravados} registro(s) gravado(s)/atualizado(s).</strong></p>
-      <table><thead><tr><th>Tabela</th><th>Registros</th><th>Resultado</th></tr></thead><tbody>
+      <div style="overflow-x:auto"><table><thead><tr><th>Tabela</th><th>Registros</th><th>Resultado</th></tr></thead><tbody>
       ${relatorio.map(r => `<tr><td>${esc(r.tabela)}</td><td>${r.n}</td>
         <td>${r.ok ? '<span class="pos">✓ ok</span>' : `<span class="neg">✗ ${esc(r.erro)}</span>`}</td></tr>`).join('')}
-      </tbody></table>
+      </tbody></table></div>
       ${falhas.length
         ? '<p class="muted">As tabelas com erro não foram gravadas. Corrija e confirme de novo — ' +
           'o que já entrou não duplica.</p><div class="toolbar" style="margin-top:10px">' +
@@ -1267,6 +1316,12 @@ function listField(name, label, options, value='', novaLabel='ou digite uma nova
 const resolveList = (data, name) => String(data[name + '__nova'] || '').trim() || data[name] || '';
 
 function lancForm(item){
+  if (item && (item.TransferenciaID || item.FaturaID)){
+    toast(item.FaturaID
+      ? 'Este lançamento é pagamento de fatura: ajuste pela tela Cartões (Pagar/Estornar).'
+      : 'Este lançamento é perna de uma transferência: editar uma perna só quebraria os saldos.', true);
+    return;
+  }
   const l = item || { Data: todayISO(), Tipo:'Saída', Status:'Pendente', FormaPagamento:'Pix' };
   const direcao = l.Tipo === 'Entrada' ? 'Entrada' : 'Saída';
   openModal(item ? 'Editar lançamento' : 'Novo lançamento', `
@@ -1278,33 +1333,57 @@ function lancForm(item){
     <div class="frow">${moneyField('Valor','Valor',l.Valor)}
     ${selectField('FormaPagamento','Forma de pagamento',FORMAS_PAGAMENTO,l.FormaPagamento)}</div>
     <div class="frow">${selectField('CartaoID','Cartão (se crédito)',[{value:'',label:'— nenhum —'},...cartoesOpts()],l.CartaoID||'')}
-    ${selectField('Status','Status',statusLanc(l.Tipo),l.Status,'id="lanc-status"')}</div>
+    ${field('TotalParcelas','Parcelas no cartão (1 = à vista)',l.TotalParcelas||1,'number','min="1" max="48"')}</div>
+    <div class="frow">${selectField('Status','Status',statusLanc(l.Tipo),l.Status,'id="lanc-status"')}<span></span></div>
     <div class="frow">${field('Vencimento','Vencimento (se pendente)',l.Vencimento||'','date')}
     ${field('DataEfetivacao','Data do pagamento/recebimento',l.DataEfetivacao||'','date')}</div>
     <div class="frow">${field('Competencia','Competência',String(l.Competencia||l.Data||todayISO()).slice(0,7),'month')}
     ${listField('Responsavel','Responsável',responsaveis(),l.Responsavel||'Familiar','ou digite outro responsável')}</div>
     ${field('Observacoes','Observações',l.Observacoes||'')}
-    <p class="muted">Crédito à vista entra no orçamento do mês da compra; parcelado não entra no orçamento. Para compra no cartão com parcelas, use Cartões → Nova compra.</p>`,
+    <p class="muted">Crédito com cartão selecionado gera a compra no cartão: à vista entra no orçamento do mês da compra; parcelado conta zero no orçamento e entra nas faturas. O saldo da conta só sai no pagamento da fatura.</p>`,
   async (data) => {
     if (!(amount(data.Valor) > 0)) throw new Error('Valor deve ser maior que zero.');
     const categoria = resolveList(data,'Categoria');
     if (!categoria) throw new Error('Selecione ou digite a categoria.');
     if (!data.Conta) throw new Error('Selecione a conta (cadastre uma em Contas, se ainda não tiver).');
+    const ehCredito = normalize(data.FormaPagamento).startsWith('credito');
+    if (ehCredito && data.Tipo !== 'Saída')
+      throw new Error('Compra no cartão é uma Saída. Troque o tipo ou a forma de pagamento.');
+    if (ehCredito && !data.CartaoID)
+      throw new Error('Selecione o cartão usado nesta compra a crédito.');
+    if (!ehCredito && data.CartaoID)
+      throw new Error('Cartão selecionado com forma de pagamento que não é crédito: troque a forma para Crédito ou limpe o cartão.');
+    const totalParcelas = parseInt(data.TotalParcelas || 1, 10) || 1;
+    if (totalParcelas < 1 || totalParcelas > 48)
+      throw new Error('O total de parcelas deve estar entre 1 e 48.');
+    if (!ehCredito && totalParcelas > 1)
+      throw new Error('Parcelas só valem para compra no cartão (forma Crédito + cartão).');
+    if (ehCredito) {
+      const card = state.Cartoes.find(c => String(c.ID) === String(data.CartaoID));
+      if (!card) throw new Error('Cartão selecionado não encontrado.');
+      if (!isAtivo(card)) throw new Error('O cartão selecionado está inativo.');
+    }
     const novo = { ...l, ...data, Categoria:categoria,
       Responsavel: resolveList(data,'Responsavel') || 'Familiar',
       Valor: money(amount(data.Valor)), ID: l.ID || uid(),
-      ParcelaAtual: Math.max(1, parseInt(l.ParcelaAtual, 10) || 1),
-      TotalParcelas: Math.max(1, parseInt(l.TotalParcelas, 10) || 1) };
+      ParcelaAtual: 1, TotalParcelas: totalParcelas };
     delete novo.Categoria__nova; delete novo.Responsavel__nova;
-    if (!novo.CartaoID) delete novo.CartaoID;
-    if (!novo.Vencimento) delete novo.Vencimento;
-    if (!novo.DataEfetivacao) delete novo.DataEfetivacao;
+    // campo limpo grava null (delete não limparia a coluna no banco)
+    if (!novo.CartaoID) novo.CartaoID = null;
+    if (!novo.Vencimento) novo.Vencimento = null;
+    if (!novo.DataEfetivacao) novo.DataEfetivacao = null;
     if (!novo.Competencia) novo.Competencia = String(novo.Data||'').slice(0,7);
-    const check = safe(()=>validateLancamento(novo, state), null);
-    const erros = Array.isArray(check) ? check : (check?.erros || check?.errors || []);
-    if (erros?.length) throw new Error(erros.join(' '));
-    if (item) await mutate('Lancamentos','update',novo,()=>{ state.Lancamentos = state.Lancamentos.map(x=>x.ID===novo.ID?novo:x); });
-    else await mutate('Lancamentos','insert',novo,()=>{ state.Lancamentos.push(novo); });
+    const check = validateLancamento(novo);
+    if (!check.ok) throw new Error(check.erros.join(' '));
+    if (item) state.Lancamentos = state.Lancamentos.map(x=>String(x.ID)===String(novo.ID)?novo:x);
+    else state.Lancamentos.push(novo);
+    const sync = syncCompraDoLancamento(state, novo, { idGen:uid });
+    if (!sync.ok) throw new Error(sync.erros.join(' '));
+    await mutateMany([{ colecao:'Lancamentos', op:item ? 'update' : 'insert', item:novo },
+      ...sync.alteracoes],
+      sync.faturaPagaAfetada
+        ? 'Salvo. Atenção: uma fatura já paga foi afetada e o valor pago foi preservado — confira em Cartões.'
+        : 'Salvo.');
   });
   const desc = document.getElementById('lanc-desc'), cat = document.getElementById('lanc-cat'),
     catNova = document.querySelector('[name="Categoria__nova"]'),
@@ -1331,20 +1410,45 @@ function lancForm(item){
 
 // editor genérico para as demais coleções
 const SPECS = {
-  Metas: [['Nome','Nome da meta','text'],['Tipo','Tipo','select:Poupança,Fundo,Quitação de dívida,Outro'],['ValorAlvo','Valor alvo','money'],['ValorAtual','Valor atual','money'],['DataAlvo','Data alvo','date'],['Conta','Conta','conta'],['Responsavel','Responsável','responsavel']],
+  Metas: [['Nome','Nome da meta','text'],['Tipo','Tipo','select:Poupança,Fundo,Quitação de dívida,Outro'],['ValorAlvo','Valor alvo','money'],['ValorAtual','Valor atual','money'],['DataAlvo','Data alvo','date'],['Conta','Conta onde o aporte fica (opcional)','conta-opcional'],['Ativo','Ativa?','bool'],['Pausada','Pausada?','bool'],['Responsavel','Responsável','responsavel']],
   Contas: [['Nome','Nome','text'],['Tipo','Tipo','select:Conta corrente,Poupança,Dinheiro,Aplicação,Carteira digital'],['SaldoInicial','Saldo inicial','money'],['Ativa','Ativa?','bool'],['Responsavel','Responsável','responsavel']],
-  Recorrentes: [['Descricao','Descrição','text'],['Tipo','Tipo','select:Saída,Entrada'],['Categoria','Categoria','categoria'],['Conta','Conta','conta'],['CartaoID','Cartão (se crédito)','cartao'],['FormaPagamento','Forma de pagamento','forma'],['Valor','Valor','money'],['DiaVencimento','Dia do vencimento','number'],['Frequencia','Frequência','select:Mensal,Semanal,Quinzenal,Anual,Parcelado'],['DataInicio','Início','date'],['DataFim','Fim (opcional)','date'],['TotalParcelas','Total de parcelas (se parcelado)','number'],['Prioridade','Prioridade','select:Essencial,Importante,Opcional'],['Ativo','Ativo?','bool'],['Responsavel','Responsável','responsavel']],
+  Recorrentes: [['Descricao','Descrição','text'],['Tipo','Tipo','select:Saída,Entrada'],['Categoria','Categoria','categoria'],['Conta','Conta','conta'],['CartaoID','Cartão (se crédito)','cartao'],['FormaPagamento','Forma de pagamento','forma'],['Valor','Valor','money'],['DiaVencimento','Dia do vencimento','number'],['Frequencia','Frequência','select:Mensal,Semanal,Quinzenal,Anual,Parcelado'],['DataInicio','Início','date'],['DataFim','Fim (opcional)','date'],['TotalParcelas','Total de parcelas (se parcelado)','number'],['ParcelasRestantes','Parcelas restantes (opcional)','number'],['Prioridade','Prioridade','select:Essencial,Importante,Opcional'],['Ativo','Ativo?','bool'],['Responsavel','Responsável','responsavel']],
   Cartoes: [['Nome','Nome','text'],['Emissor','Emissor/banco','select:PicPay,Nubank,Bradesco,Banco do Brasil,Itaú,Santander,Caixa,Inter,C6 Bank,Mercado Pago,Sicredi,Sicoob,Outro'],['Titular','Titular','text'],['FinalCartao','Últimos 4 dígitos','text'],['LimiteTotal','Limite total','money'],['DisponivelInicial','Disponível inicial','money'],['DiaFechamento','Dia de fechamento','number'],['DiaVencimento','Dia de vencimento','number'],['ContaPagamento','Conta de pagamento','conta'],['Ativo','Ativo?','bool'],['Responsavel','Responsável','responsavel']],
   ComprasCartao: [['Descricao','Descrição','text'],['Data','Data da compra','date'],['Estabelecimento','Estabelecimento','text'],['Categoria','Categoria','categoria'],['Valor','Valor','money'],['ValorTotal','Valor total','money'],['ValorParcela','Valor da parcela','money'],['CompetenciaFatura','Competência da fatura','mes'],['ParcelaAtual','Parcela atual','number'],['TotalParcelas','Total de parcelas (1 = à vista)','number'],['Status','Status','select:Aberta,Parcial,Paga,Cancelada'],['Responsavel','Responsável','responsavel']],
   Orcamentos: [['Categoria','Categoria','categoria'],['Mes','Mês','mes'],['Limite','Limite mensal','money'],['Responsavel','Responsável','responsavel']],
   Categorias: [['Nome','Nome da categoria','text'],['Tipo','Tipo','select:Saída,Entrada,Neutro'],['CategoriaPai','Categoria principal (pai)','categoria-pai'],['Ativa','Ativa?','bool']],
-  Faturas: [['Competencia','Competência','mes'],['ValorTotal','Valor total','money'],['Vencimento','Vencimento','date'],['Status','Status','select:Aberta,Parcial,Paga,Cancelada'],['ContaPagamento','Conta de pagamento','conta'],['DataPagamento','Data do pagamento','date']],
+  Faturas: [['ValorTotal','Valor total','money'],['Vencimento','Vencimento','date'],['ContaPagamento','Conta de pagamento','conta'],['DataPagamento','Data do pagamento','date']],
   RegrasCategoria: [['Nome','Nome da regra','text'],['Operador','Operador','select:contem,igual,comecaCom,nao contem'],['Padrao','Texto a buscar na descrição','text'],['Categoria','Categoria aplicada','categoria'],['Conta','Conta (opcional)','conta-opcional'],['Prioridade','Prioridade (menor = primeiro)','number'],['Ativo','Ativa?','bool']]
 };
+function compraEditForm(item){
+  const cadeia = cadeiaCompra(state, item.ID);
+  const rep0 = cadeia[0] || item;
+  openModal('Editar compra no cartão', `
+    <p class="muted">A edição vale para a compra inteira (${cadeia.length} parcela(s)) e recalcula as faturas afetadas.</p>
+    ${selectField('cartaoId','Cartão',cartoesOpts(),rep0.CartaoID)}
+    ${field('descricao','Descrição',String(rep0.Descricao||'').replace(/\s*\(\d+\s*\/\s*\d+\)\s*$/,''),'text','required')}
+    <div class="frow">${listField('categoria','Categoria',cats('Saída'),rep0.Categoria||'')}
+    ${field('dataCompra','Data da compra',String(rep0.DataCompra||rep0.Data||todayISO()).slice(0,10),'date','required')}</div>
+    ${field('estabelecimento','Estabelecimento',rep0.Estabelecimento||'')}
+    <div class="frow">${moneyField('valorTotal','Valor total',rep0.ValorTotal)}
+    ${field('totalParcelas','Parcelas (1 = à vista)',rep0.TotalParcelas||1,'number','min="1" max="48"')}</div>
+    <div class="frow">${selectField('status','Status',[{value:'Aberta',label:'Aberta'},{value:'Cancelada',label:'Cancelada (sai do orçamento e da fatura)'}],rep0.Status==='Cancelada'?'Cancelada':'Aberta')}
+    ${listField('responsavel','Responsável',responsaveis(),rep0.Responsavel||'Familiar','ou digite outro responsável')}</div>`,
+  async (data) => {
+    const r = editarCompraCartao(state, item.ID, { ...data,
+      categoria:resolveList(data,'categoria'),
+      responsavel:resolveList(data,'responsavel') || 'Familiar' }, { idGen:uid });
+    if (!r.ok) throw new Error(r.erros.join(' '));
+    await mutateMany(r.alteracoes, r.faturaPagaAfetada
+      ? 'Compra salva. Atenção: uma fatura já paga foi afetada e o valor pago foi preservado — confira em Cartões.'
+      : 'Compra salva (' + r.parcelas + ' parcela(s)) e faturas recalculadas.');
+  });
+}
 function genericForm(col, item){
+  if (col === 'ComprasCartao' && item) return compraEditForm(item);
   const spec = SPECS[col]; if (!spec) return;
   const it = item || { Data: todayISO(), Mes: month, TotalParcelas: 1, ParcelaAtual: 1, Status: col==='ComprasCartao' ? 'Aberta' : undefined };
-  const cardField = ['ComprasCartao','Faturas'].includes(col)
+  const cardField = col === 'ComprasCartao'
     ? selectField('CartaoID','Cartão', cartoesOpts(), it.CartaoID || cartoesOpts()[0]?.value) : '';
   const campoLista = ([name,label,type]) => {
     if (type === 'money') return moneyField(name, label, it[name]);
@@ -1377,8 +1481,16 @@ function genericForm(col, item){
       else if (['categoria','responsavel'].includes(type)) novo[name] = resolveList(data, name);
       else novo[name] = data[name];
     }
-    if (['ComprasCartao','Faturas'].includes(col)) novo.CartaoID = data.CartaoID;
-    if (col === 'Recorrentes' && !novo.CartaoID) delete novo.CartaoID;
+    if (col === 'ComprasCartao') novo.CartaoID = data.CartaoID;
+    if (col === 'Recorrentes' && !novo.CartaoID) novo.CartaoID = null;
+    if (col === 'Cartoes' && novo.FinalCartao && !/^\d{1,4}$/.test(String(novo.FinalCartao).trim()))
+      throw new Error('Final do cartão: informe só os últimos 4 dígitos (nunca o número inteiro).');
+    if (col === 'Faturas') {
+      // editar o total vira AjusteManual (sobrevive à reconstrução das faturas)
+      novo.AjusteManual = money(amount(novo.ValorTotal) -
+        somaParcelasCompetencia(state, novo.CartaoID, novo.Competencia));
+    }
+    if (col === 'RegrasCategoria') novo.Campo = 'Descricao';
     if (col === 'Orcamentos' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Mes||'')))
       throw new Error('Mês inválido: use aaaa-mm (ex.: 2026-12).');
     if (col === 'Faturas' && novo.Competencia && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Competencia)))
@@ -1451,6 +1563,13 @@ function genericForm(col, item){
     }
     if (item) {
       state[col] = state[col].map(x=>String(x.ID)===String(novo.ID)?novo:x);
+      if (col === 'Cartoes' && (amount(item.DiaVencimento) !== amount(novo.DiaVencimento) ||
+          amount(item.DiaFechamento) !== amount(novo.DiaFechamento))) {
+        state.Faturas.filter(f => String(f.CartaoID) === String(novo.ID) &&
+          normalize(f.Status) !== 'paga' && !String(f.Status||'').toLowerCase().startsWith('cancelad'))
+          .forEach(f => { f.Vencimento = vencimentoFatura(f.Competencia, novo.DiaFechamento, novo.DiaVencimento);
+            alteracoes.push({ colecao:'Faturas', op:'update', item:f }); });
+      }
       await mutateMany([{ colecao:col, op:'update', item:novo }, ...alteracoes], 'Salvo.');
     } else await mutate(col,'insert',novo,()=>{ state[col].push(novo); });
   });
@@ -1504,7 +1623,13 @@ function transferLimiteForm(){
 function budgetForm(item){
   const o = item || { Mes:month, Limite:0 };
   const fontes = item ? state.OrcamentoFontes.filter(f => String(f.OrcamentoID) === String(item.ID)) : [];
-  const fDeb = fontes.find(f => f.TipoFonte === 'Conta'), fCre = fontes.find(f => f.TipoFonte === 'Cartao');
+  // fonte ATIVA (a inativa antiga vinha preenchida e duplicava ao salvar)
+  const fDeb = item ? fonteEditavel(state, item.ID, 'Conta') : null;
+  const fCre = item ? fonteEditavel(state, item.ID, 'Cartao') : null;
+  const outrasFontes = fontes.filter(f => f !== fDeb && f !== fCre &&
+    String(f.Ativo) !== 'false' && f.Ativo !== false &&
+    !(f.TipoFonte === 'Conta' && String(f.FonteID) === String(fDeb?.FonteID)) &&
+    !(f.TipoFonte === 'Cartao' && String(f.FonteID) === String(fCre?.FonteID)));
   const catsSel = new Set(item ? safe(()=>budgetCategories(state, item),[]) : []);
   openModal((item ? 'Editar ' : 'Novo ') + 'orçamento', `
     <div class="frow">${listField('Categoria','Categoria principal',cats('Saída'),o.Categoria||'')}
@@ -1521,7 +1646,7 @@ function budgetForm(item){
     ${moneyField('limiteDebito','Limite débito',fDeb?.Limite ?? '')}</div>
     <div class="frow">${selectField('cartaoCredito','Cartão (crédito)',cartoesOpts(),fCre?.FonteID || cartoesOpts()[0]?.value)}
     ${moneyField('limiteCredito','Limite crédito',fCre?.Limite ?? '')}</div>
-    ${fontes.length > 2 ? `<p class="muted">Este orçamento tem ${fontes.length} fontes. As fontes extras são preservadas ao salvar.</p>` : ''}
+    ${outrasFontes.length ? `<p class="muted">Este orçamento tem outras fontes ativas (${outrasFontes.map(f=>esc(f.NomeFonte||f.TipoFonte)+' '+fmt(f.Limite)).join(', ')}), preservadas ao salvar. Fontes duplicadas/inativas são limpas ao salvar.</p>` : ''}
     <p class="muted">O ideal é débito + crédito somarem o limite total. Crédito só conta compra à vista no orçamento.</p>`,
   async (data) => {
     const form = document.getElementById('modal-form');
@@ -1529,6 +1654,14 @@ function budgetForm(item){
     const novo = { ...o, ID:o.ID || uid(), Categoria:resolveList(data,'Categoria').trim(), Mes:data.Mes,
       Limite:money(amount(data.Limite)), Responsavel:resolveList(data,'Responsavel') || 'Familiar' };
     if (!novo.Categoria) throw new Error('Selecione ou digite a categoria principal.');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(novo.Mes||'')))
+      throw new Error('Mês inválido: use aaaa-mm (ex.: 2026-12).');
+    if (amount(data.Limite) < 0 || amount(data.limiteDebito) < 0 || amount(data.limiteCredito) < 0)
+      throw new Error('Limites não podem ser negativos.');
+    if (state.Orcamentos.some(o => String(o.ID) !== String(novo.ID) &&
+        String(o.Mes||'').slice(0,7) === novo.Mes &&
+        normalize(o.Categoria) === normalize(novo.Categoria)))
+      throw new Error('Já existe orçamento de ' + novo.Categoria + ' neste mês. Edite o existente ou transfira limite.');
     const alteracoes = [];
     if (item){ state.Orcamentos = state.Orcamentos.map(x => String(x.ID)===String(novo.ID) ? novo : x);
       alteracoes.push({ colecao:'Orcamentos', op:'update', item:novo }); }
@@ -1541,24 +1674,19 @@ function budgetForm(item){
       state.OrcamentoCategorias.push(link);
       alteracoes.push({ colecao:'OrcamentoCategorias', op:'insert', item:link });
     });
-    // só substitui a 1ª fonte de débito e a 1ª de crédito (as editáveis);
-    // fontes extras existentes são preservadas, não colapsadas.
-    const substituidas = [fDeb, fCre].filter(Boolean);
-    substituidas.forEach(x => alteracoes.push({ colecao:'OrcamentoFontes', op:'delete', item:x }));
-    state.OrcamentoFontes = state.OrcamentoFontes.filter(x =>
-      !substituidas.some(y => String(y.ID) === String(x.ID)));
+    // Substitui as fontes sem duplicar (atualiza a existente, apaga
+    // duplicadas/inativas, preserva outras contas/cartões ativos).
     const conta = state.Contas.find(c => String(c.ID) === String(data.contaDebito));
     const cartao = state.Cartoes.find(c => String(c.ID) === String(data.cartaoCredito));
-    if (conta && amount(data.limiteDebito) > 0){
-      const f = { ID:uid(), OrcamentoID:novo.ID, TipoFonte:'Conta', FonteID:conta.ID,
-        NomeFonte:conta.Nome, Limite:money(amount(data.limiteDebito)), Ativo:true };
-      state.OrcamentoFontes.push(f); alteracoes.push({ colecao:'OrcamentoFontes', op:'insert', item:f });
-    }
-    if (cartao && amount(data.limiteCredito) > 0){
-      const f = { ID:uid(), OrcamentoID:novo.ID, TipoFonte:'Cartao', FonteID:cartao.ID,
-        NomeFonte:cartao.Nome, Limite:money(amount(data.limiteCredito)), Ativo:true };
-      state.OrcamentoFontes.push(f); alteracoes.push({ colecao:'OrcamentoFontes', op:'insert', item:f });
-    }
+    if (amount(data.limiteDebito) > 0 && !conta) throw new Error('Selecione a conta do limite débito.');
+    if (amount(data.limiteCredito) > 0 && !cartao) throw new Error('Selecione o cartão do limite crédito.');
+    const fontesR = substituirFontesOrcamento(state, { orcamentoId:novo.ID, idGen:uid,
+      debito:{ fonteId:conta?.ID || fDeb?.FonteID || '', nome:conta?.Nome || '',
+        limite:amount(data.limiteDebito) },
+      credito:{ fonteId:cartao?.ID || fCre?.FonteID || '', nome:cartao?.Nome || '',
+        limite:amount(data.limiteCredito) } });
+    if (!fontesR.ok) throw new Error(fontesR.erros.join(' '));
+    alteracoes.push(...fontesR.alteracoes);
     await mutateMany(alteracoes, 'Orçamento salvo.');
   });
 }
@@ -1672,6 +1800,9 @@ function configForm(){
   async (data) => {
     if (chaveEhServiceRole(data.anonKey))
       throw new Error('Nunca use a service_role/secret no app. Use a anon/publishable key.');
+    if (!/^https:\/\//i.test(data.url.trim()) &&
+        !/^http:\/\/(localhost|127\.0\.0\.1)([:/]|$)/i.test(data.url.trim()))
+      throw new Error('A URL do Supabase precisa começar com https://');
     const anterior = getConfig();
     const nova = { url:data.url.trim().replace(/\/$/,''), anonKey:data.anonKey.trim(),
       householdId:data.householdId.trim(), manual:true };
@@ -1689,18 +1820,27 @@ async function confirmDelete(col, id){
   if (!item){ toast('Registro não encontrado. Atualize a tela.', true); return; }
   const vinculos = [];
   if (col === 'Contas') {
-    const n = state.Lancamentos.filter(x=>x.Conta===item.Nome).length;
+    const n = state.Lancamentos.filter(x=>normalize(x.Conta)===normalize(item.Nome)).length;
     if (n) vinculos.push(n + ' lançamento(s)');
-    if (state.Recorrentes.some(x=>x.Conta===item.Nome)) vinculos.push('recorrentes');
-    if (state.OrcamentoFontes.some(x=>x.NomeFonte===item.Nome)) vinculos.push('fontes de orçamento');
+    if (state.Recorrentes.some(x=>normalize(x.Conta)===normalize(item.Nome))) vinculos.push('recorrentes');
+    if (state.OrcamentoFontes.some(x=>normalize(x.NomeFonte)===normalize(item.Nome))) vinculos.push('fontes de orçamento');
+    if (state.Metas.some(x=>normalize(x.Conta)===normalize(item.Nome))) vinculos.push('metas');
+    if (state.Faturas.some(x=>normalize(x.ContaPagamento)===normalize(item.Nome))) vinculos.push('faturas');
+    if (state.Cartoes.some(x=>normalize(x.ContaPagamento)===normalize(item.Nome))) vinculos.push('cartões');
   }
   if (col === 'Cartoes') {
     if (state.ComprasCartao.some(x=>String(x.CartaoID)===String(id))) vinculos.push('compras');
     if (state.Faturas.some(x=>String(x.CartaoID)===String(id))) vinculos.push('faturas');
     if (state.OrcamentoFontes.some(x=>String(x.FonteID)===String(id))) vinculos.push('fontes de orçamento');
+    if (state.Lancamentos.some(x=>String(x.CartaoID||'')===String(id))) vinculos.push('lançamentos');
+    if (state.Recorrentes.some(x=>String(x.CartaoID||'')===String(id))) vinculos.push('recorrentes');
   }
-  if (col === 'Categorias' && state.Lancamentos.some(x=>x.Categoria===item.Nome))
-    vinculos.push('lançamentos');
+  if (col === 'Categorias') {
+    if (state.Lancamentos.some(x=>normalize(x.Categoria)===normalize(item.Nome))) vinculos.push('lançamentos');
+    if (state.ComprasCartao.some(x=>normalize(x.Categoria)===normalize(item.Nome))) vinculos.push('compras no cartão');
+    if (state.Orcamentos.some(x=>normalize(x.Categoria)===normalize(item.Nome))) vinculos.push('orçamentos');
+    if (state.RegrasCategoria.some(x=>normalize(x.Categoria)===normalize(item.Nome))) vinculos.push('regras de categoria');
+  }
   if (col === 'Faturas' && state.Lancamentos.some(x=>String(x.FaturaID||'')===String(id)))
     vinculos.push('pagamento(s) — estorne antes');
   if (vinculos.length) {
@@ -1711,8 +1851,29 @@ async function confirmDelete(col, id){
     toast('Este lançamento faz parte de uma transferência/pagamento de fatura. Use Estornar/desfazer na tela própria.', true);
     return;
   }
-  if (!confirm(`Excluir "${item.Descricao || item.Nome || item.Categoria || id}"?`)) return;
+  if (col === 'ComprasCartao') {
+    const cadeia = cadeiaCompra(state, id);
+    if (!confirm(`Excluir a compra "${item.Descricao || id}" inteira (${cadeia.length} parcela(s))? As faturas afetadas serão recalculadas.`)) return;
+    try {
+      const r = excluirCompraCartao(state, id, { idGen:uid });
+      if (!r.ok) throw new Error(r.erros.join(' '));
+      await mutateMany(r.alteracoes, r.faturaPagaAfetada
+        ? 'Compra excluída. Atenção: uma fatura já paga foi afetada e o valor pago foi preservado.'
+        : 'Compra excluída e faturas recalculadas.');
+    } catch(e) { /* toast já mostrado */ }
+    return;
+  }
+  const comprasVinculadas = col === 'Lancamentos' ? comprasDoLancamento(state, id) : [];
+  if (!confirm(`Excluir "${item.Descricao || item.Nome || item.Categoria || id}"?` +
+      (comprasVinculadas.length ? ` A compra no cartão vinculada (${comprasVinculadas.length} parcela(s)) também será excluída e as faturas recalculadas.` : ''))) return;
   try {
+    if (comprasVinculadas.length) {
+      const r = excluirCompraCartao(state, comprasVinculadas[0].ID, { idGen:uid });
+      state.Lancamentos = state.Lancamentos.filter(x=>String(x.ID)!==String(id));
+      await mutateMany([...r.alteracoes, { colecao:'Lancamentos', op:'delete', item }],
+        'Lançamento e compra no cartão excluídos.');
+      return;
+    }
     if (col === 'Orcamentos'){
       const filhos = [
         ...state.OrcamentoFontes.filter(x=>String(x.OrcamentoID)===String(id))
@@ -1769,6 +1930,13 @@ document.addEventListener('click', async (e) => {
       else toast((r.erros||[]).join(' ') || 'Não consegui estornar.', true); } return; }
   const det = e.target.closest('[data-fatura-detalhe]');
   if (det){ faturaDetalhe(det.dataset.faturaDetalhe); return; }
+  const reb = e.target.closest('[data-rebuild-faturas]');
+  if (reb){
+    if (!confirm('Reconstruir as faturas deste cartão a partir das compras? Totais de faturas já pagas são preservados.')) return;
+    const r = rebuildFaturasCartao(state, reb.dataset.rebuildFaturas, { idGen:uid });
+    if (r.alteracoes.length) await mutateMany(r.alteracoes, 'Faturas reconstruídas a partir das compras.');
+    else toast('Faturas já estavam conferindo com as compras.');
+    return; }
   const ap = e.target.closest('[data-aporte]');
   if (ap){ aporteForm(ap.dataset.aporte); return; }
   const sug = e.target.closest('[data-criar-sug]');
@@ -1932,7 +2100,12 @@ document.addEventListener('click', async (e) => {
 document.addEventListener('input', (e) => {
   if (e.target.dataset && e.target.dataset.impField && e.target.tagName === 'INPUT' && import2Preview){
     const it = import2Preview.itens[Number(e.target.dataset.impIdx)];
-    if (it && e.target.value.trim()) it[e.target.dataset.impField] = e.target.value.trim();
+    if (it) {
+      if (e.target.value.trim()) it[e.target.dataset.impField] = e.target.value.trim();
+      else { const sel = document.querySelector(
+          `select[data-imp-idx="${e.target.dataset.impIdx}"][data-imp-field="${e.target.dataset.impField}"]`);
+        if (sel) it[e.target.dataset.impField] = sel.value; }
+    }
     return;
   }
   if (e.target.id === 'search' || e.target.id === 'compra-search'){
@@ -1965,7 +2138,7 @@ document.addEventListener('change', (e) => {
         render(); toast('Erro ao ler o arquivo: ' + (err.message || err), true); });
   }
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape'){ closeModal(); if (sidebarOpen){ sidebarOpen=false; render(); } } });
 
 async function init(){
   if (window.NF3_FORCE_DEMO && mode !== 'supabase') mode = 'demo';
@@ -1977,7 +2150,7 @@ async function init(){
   if (mode === 'supabase' && getConfig() && getSession()){
     userEmail = getSession().email || '';
     try { await sbRefreshIfNeeded(); }
-    catch(err){ lsDel(LS.session); lsDel(LS.mode); mode=''; render();
+    catch(err){ lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache); mode=''; state=emptyState(); render();
       toast(err.message, true); return; }
     loadCache(); render();
     try { await sbLoadAll(); render(); }
