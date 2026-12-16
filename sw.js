@@ -1,4 +1,4 @@
-const CACHE = 'nf3-shell-v4';
+const CACHE = 'nf3-shell-v5';
 const SHELL = ['./', './index.html', './assets/app.css', './assets/app.js', './assets/config.js', './assets/core.js', './manifest.webmanifest', './icon.svg'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
