@@ -1,28 +1,10 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, faturaRestante, faturaPagaValor } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
 const TABLES = { Contas:'contas', Categorias:'categorias', Lancamentos:'lancamentos', Cartoes:'cartoes', ComprasCartao:'compras_cartao', Faturas:'faturas', Orcamentos:'orcamentos', OrcamentoFontes:'orcamento_fontes', OrcamentoCategorias:'orcamento_categorias', Transferencias:'transferencias', Recorrentes:'recorrentes', Metas:'metas', RegrasCategoria:'regras_categoria', OrcamentoHistorico:'orcamento_historico', PatrimonioHistorico:'patrimonio_historico', Importacoes:'importacoes' };
-// campo frontend (planilha) -> coluna snake_case
-// alinhado 1:1 com supabase/schema.sql e migracao/converter.mjs —
-// coluna fora do schema faz o PostgREST rejeitar a gravação inteira.
-const TO_DB = { ID:'legacy_id', Nome:'nome', Tipo:'tipo', SaldoInicial:'saldo_inicial', Responsavel:'responsavel', Ativa:'ativa', Ativo:'ativo',
-  CategoriaPai:'categoria_pai', CriadoEm:'criado_em', Anexo:'anexo',
-  Data:'data', Descricao:'descricao', Categoria:'categoria', Conta:'conta', FormaPagamento:'forma_pagamento', Valor:'valor', Status:'status', Vencimento:'vencimento',
-  Observacoes:'observacoes', CartaoID:'cartao_id', TransferenciaID:'transferencia_id', FaturaID:'fatura_id', OrcamentoID:'orcamento_id', ParcelaAtual:'parcela_atual',
-  TotalParcelas:'total_parcelas', DataEfetivacao:'data_efetivacao', Competencia:'competencia', Limite:'limite', DiaFechamento:'dia_fechamento',
-  DiaVencimento:'dia_vencimento', ContaPagamento:'conta_pagamento', ValorTotal:'valor_total', DataPagamento:'data_pagamento', Mes:'mes', TipoFonte:'tipo_fonte',
-  NomeFonte:'nome_fonte', ContaOrigem:'conta_origem', ContaDestino:'conta_destino',
-  LancamentoOrigemID:'lancamento_origem_id', LancamentoDestinoID:'lancamento_destino_id', Origem:'origem',
-  Emissor:'emissor', Titular:'titular', FinalCartao:'final_cartao', DataCadastro:'data_cadastro',
-  DataCompra:'data_compra', Estabelecimento:'estabelecimento', ChaveImportacao:'chave_importacao',
-  ImportacaoID:'importacao_id', AjusteManual:'ajuste_manual', Arquivo:'arquivo', Quantidade:'quantidade', DataImportacao:'data_importacao', Padrao:'valor',
-  Frequencia:'frequencia', DataInicio:'data_inicio', DataFim:'data_fim',
-  ParcelasRestantes:'parcelas_restantes', Prioridade:'prioridade', Pausada:'pausada',
-  Campo:'campo', Operador:'operador',
-  DataAlteracao:'data_alteracao', Usuario:'usuario', ValorTotalAnterior:'valor_total_anterior', ValorTotalNovo:'valor_total_novo', DistribuicaoAnteriorJson:'distribuicao_anterior_json', DistribuicaoNovaJson:'distribuicao_nova_json', SaldoTotal:'saldo_total', ValorAlvo:'valor_alvo', LimiteTotal:'limite_total', DisponivelInicial:'disponivel_inicial', ValorParcela:'valor_parcela', CompetenciaFatura:'competencia_fatura', FonteID:'fonte_id', ValorAtual:'valor_atual', DataAlvo:'data_alvo' };
-const FROM_DB = Object.fromEntries(Object.entries(TO_DB).map(([k,v]) => [v,k]));
-const NUM_FIELDS = new Set(['Valor','ValorTotal','ValorParcela','Limite','LimiteTotal','DisponivelInicial','SaldoInicial','ValorAlvo','ValorAtual','ParcelaAtual','TotalParcelas','DiaFechamento','DiaVencimento','ValorTotalAnterior','ValorTotalNovo','SaldoTotal']);
+// mapeamento banco<->app mora no core.js (TO_DB/NUM_FIELDS/rowToItem):
+// a coluna `valor` colide Valor x Padrao de regra — ver core.js.
 const LS = { config:'nf3_config', session:'nf3_session', demo:'nf3_demo', cache:'nf3_cache', mode:'nf3_mode' };
 
 const $app = document.getElementById('app');
@@ -175,17 +157,6 @@ async function sbRefreshIfNeeded(){
   })().finally(() => { refreshPromise = null; });
   return refreshPromise;
 }
-function rowToItem(row){
-  const item = { _uuid: row.id, _household: row.household_id, _updated: row.updated_at || null };
-  for (const [k,v] of Object.entries(row)){
-    if (['id','household_id','created_at','updated_at'].includes(k)) continue;
-    const field = FROM_DB[k]; if (field) item[field] = NUM_FIELDS.has(field) && v != null ? amount(v) : v;
-  }
-  item.ID = row.legacy_id || row.id;
-  if (row.data_compra && !item.Data) item.Data = row.data_compra;
-  if (row.valor && !item.Padrao && row.categoria) item.Padrao = row.valor;
-  return item;
-}
 function itemToRow(item, col){
   const row = {};
   for (const [k,v] of Object.entries(item)){
@@ -236,7 +207,7 @@ async function sbLoadAll(){
       if (col !== 'Importacoes') throw e;
       importacoesIndisponivel = true; // SQL de lotes ainda não rodado
     }
-    next[col] = rows.map(rowToItem);
+    next[col] = rows.map(r => rowToItem(r, col));
   }
   state = next; cacheAt = new Date().toISOString();
   lsSet(LS.cache, JSON.stringify({ at: cacheAt, state }));
@@ -245,7 +216,12 @@ async function sbLoadAll(){
     const rows = await sbFetch('/rest/v1/sync_status?select=*&order=executado_em.desc&limit=1');
     syncStatus = rows?.[0] || { status: 'nunca', detalhe: 'Nenhuma sincronização registrada ainda.' };
   } catch (e) {
-    syncStatus = { status: 'erro', detalhe: 'Não consegui ler o status da sincronização: ' + e.message };
+    // permission denied / tabela ausente = espelho ainda não configurado:
+    // aviso discreto na Administração, sem banner vermelho no dashboard.
+    const naoConfigurado = /permission denied|does not exist|schema cache|404/i.test(e.message || '');
+    syncStatus = naoConfigurado
+      ? { status: 'nao_configurado', detalhe: 'Espelho diário para a planilha ainda não configurado. Rode supabase/importacoes.sql no SQL Editor e configure o gatilho diário.' }
+      : { status: 'erro', detalhe: 'Não consegui ler o status da sincronização: ' + e.message };
   }
   } finally { carregandoDados = false; }
 }
@@ -256,9 +232,11 @@ function syncCard(){
   const quando = st.executado_em ? new Date(st.executado_em).toLocaleString('pt-BR') : '—';
   const atrasada = st.status === 'ok' && st.executado_em &&
     (Date.now() - Date.parse(st.executado_em)) > 36 * 3600 * 1000;
-  const cls = st.status === 'ok' && !atrasada ? 'pos' : 'neg';
+  const discreto = ['nunca', 'nao_configurado', 'desconhecido'].includes(st.status);
+  const cls = st.status === 'ok' && !atrasada ? 'pos' : (discreto ? 'muted' : 'neg');
   const titulo = st.status === 'ok'
     ? (atrasada ? '⚠ Espelho da planilha atrasado' : '✓ Espelho da planilha em dia')
+    : discreto ? 'Espelho da planilha ainda não configurado'
     : '⚠ Sincronização com a planilha falhou';
   return `<section class="card"><h2>Espelho na planilha Google</h2>
     <p class="${cls}"><strong>${titulo}</strong></p>
@@ -271,11 +249,18 @@ function syncBanner(){
   const atrasada = syncStatus.status === 'ok' && syncStatus.executado_em &&
     (Date.now() - Date.parse(syncStatus.executado_em)) > 36 * 3600 * 1000;
   if (syncStatus.status === 'ok' && !atrasada) return '';
+  // nunca rodou / ainda não configurado: sem banner (detalhe fica na Administração)
+  if (['nunca', 'nao_configurado', 'desconhecido'].includes(syncStatus.status)) return '';
   return `<section class="card" role="alert"><p class="neg"><strong>⚠ Espelho da planilha ${atrasada ? 'atrasado' : 'com falha'}</strong></p>
     <p class="muted">${esc(syncStatus.detalhe || 'Confira em Mais > Espelho na planilha Google.')}</p></section>`;
 }
 function loadCache(){
-  try { const c = JSON.parse(lsGet(LS.cache) || 'null'); if (c?.state){ state = {...emptyState(), ...c.state}; cacheAt = c.at; return true; } } catch {}
+  try { const c = JSON.parse(lsGet(LS.cache) || 'null'); if (c?.state){ state = {...emptyState(), ...c.state};
+    // cache gravado antes da correção do mapeamento: Valor veio como Padrao
+    for (const [col, itens] of Object.entries(state))
+      if (col !== 'RegrasCategoria' && Array.isArray(itens))
+        itens.forEach(it => { if (it && it.Valor == null && it.Padrao != null && isFinite(amount(it.Padrao))) it.Valor = amount(it.Padrao); });
+    cacheAt = c.at; return true; } } catch {}
   return false;
 }
 // CRUD otimista com rollback

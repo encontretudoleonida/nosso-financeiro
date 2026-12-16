@@ -1434,3 +1434,41 @@ export function sanitizeRowForDb(table, row) {
   // legado: compra com Data/Valor já caiu na whitelist; garante data_compra
   return r;
 }
+
+// ---------- mapeamento banco (snake_case) <-> app (planilha) ----------
+// ATENÇÃO à colisão: a coluna `valor` é o Valor do lançamento/recorrente/
+// transferência, mas nas RegrasCategoria ela guarda o Padrão (texto).
+// Inverter TO_DB de forma ingênua faz `valor` virar Padrao e TODO lançamento
+// recarregado do banco perde o Valor (dashboard zerado, bug 2026-12-15).
+export const TO_DB = { ID:'legacy_id', Nome:'nome', Tipo:'tipo', SaldoInicial:'saldo_inicial', Responsavel:'responsavel', Ativa:'ativa', Ativo:'ativo',
+  CategoriaPai:'categoria_pai', CriadoEm:'criado_em', Anexo:'anexo',
+  Data:'data', Descricao:'descricao', Categoria:'categoria', Conta:'conta', FormaPagamento:'forma_pagamento', Valor:'valor', Status:'status', Vencimento:'vencimento',
+  Observacoes:'observacoes', CartaoID:'cartao_id', TransferenciaID:'transferencia_id', FaturaID:'fatura_id', OrcamentoID:'orcamento_id', ParcelaAtual:'parcela_atual',
+  TotalParcelas:'total_parcelas', DataEfetivacao:'data_efetivacao', Competencia:'competencia', Limite:'limite', DiaFechamento:'dia_fechamento',
+  DiaVencimento:'dia_vencimento', ContaPagamento:'conta_pagamento', ValorTotal:'valor_total', DataPagamento:'data_pagamento', Mes:'mes', TipoFonte:'tipo_fonte',
+  NomeFonte:'nome_fonte', ContaOrigem:'conta_origem', ContaDestino:'conta_destino',
+  LancamentoOrigemID:'lancamento_origem_id', LancamentoDestinoID:'lancamento_destino_id', Origem:'origem',
+  Emissor:'emissor', Titular:'titular', FinalCartao:'final_cartao', DataCadastro:'data_cadastro',
+  DataCompra:'data_compra', Estabelecimento:'estabelecimento', ChaveImportacao:'chave_importacao',
+  ImportacaoID:'importacao_id', AjusteManual:'ajuste_manual', Arquivo:'arquivo', Quantidade:'quantidade', DataImportacao:'data_importacao', Padrao:'valor',
+  Frequencia:'frequencia', DataInicio:'data_inicio', DataFim:'data_fim',
+  ParcelasRestantes:'parcelas_restantes', Prioridade:'prioridade', Pausada:'pausada',
+  Campo:'campo', Operador:'operador',
+  DataAlteracao:'data_alteracao', Usuario:'usuario', ValorTotalAnterior:'valor_total_anterior', ValorTotalNovo:'valor_total_novo', DistribuicaoAnteriorJson:'distribuicao_anterior_json', DistribuicaoNovaJson:'distribuicao_nova_json', SaldoTotal:'saldo_total', ValorAlvo:'valor_alvo', LimiteTotal:'limite_total', DisponivelInicial:'disponivel_inicial', ValorParcela:'valor_parcela', CompetenciaFatura:'competencia_fatura', FonteID:'fonte_id', ValorAtual:'valor_atual', DataAlvo:'data_alvo' };
+// reverso SEM Padrao: `valor` volta como Valor; RegrasCategoria trata à parte
+export const FROM_DB = Object.fromEntries(
+  Object.entries(TO_DB).filter(([k]) => k !== 'Padrao').map(([k, v]) => [v, k]));
+export const NUM_FIELDS = new Set(['Valor','ValorTotal','ValorParcela','Limite','LimiteTotal','DisponivelInicial','SaldoInicial','ValorAlvo','ValorAtual','ParcelaAtual','TotalParcelas','DiaFechamento','DiaVencimento','ValorTotalAnterior','ValorTotalNovo','SaldoTotal']);
+
+export function rowToItem(row, col = '') {
+  const item = { _uuid: row.id, _household: row.household_id, _updated: row.updated_at || null };
+  for (const [k, v] of Object.entries(row)) {
+    if (['id', 'household_id', 'created_at', 'updated_at'].includes(k)) continue;
+    if (k === 'valor' && col === 'RegrasCategoria') { item.Padrao = v; item.Valor = v; continue; }
+    const field = FROM_DB[k];
+    if (field) item[field] = NUM_FIELDS.has(field) && v != null ? amount(v) : v;
+  }
+  item.ID = row.legacy_id || row.id;
+  if (row.data_compra && !item.Data) item.Data = row.data_compra;
+  return item;
+}
