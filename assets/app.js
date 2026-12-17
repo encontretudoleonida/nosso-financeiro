@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isBradescoCsv, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isBradescoCsv, isC6Extrato, pdfItemsToText, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
@@ -80,6 +80,57 @@ async function lerArquivoTexto(file){
   const buf = await file.arrayBuffer();
   try { return new TextDecoder('utf-8', { fatal:true }).decode(buf); }
   catch { return new TextDecoder('windows-1252').decode(buf); }
+}
+// Extrato em PDF (C6): extrai o texto com o PDF.js embutido no app.
+// Se o PDF tiver senha, ela é pedida NA HORA, usada só nesta abertura e
+// NÃO é salva em nenhum lugar (nem no aparelho, nem no banco).
+async function extrairTextoDoPdf(file, senha){
+  const lib = window.pdfjsLib;
+  if (!lib) throw new Error('O leitor de PDF do app não carregou. Recarregue a página e tente de novo.');
+  lib.GlobalWorkerOptions.workerSrc = './assets/pdf.worker.min.js';
+  const data = await file.arrayBuffer(); // relê a cada tentativa (o PDF.js consome o buffer)
+  const pdf = await lib.getDocument({ data, password: senha || undefined }).promise;
+  const paginas = [];
+  for (let p = 1; p <= pdf.numPages; p++){
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    paginas.push(tc.items.map(it => ({ str: it.str, x: it.transform[4], y: it.transform[5] })));
+  }
+  return pdfItemsToText(paginas);
+}
+function pedirSenhaPdf(incorreta){
+  return new Promise(resolve => {
+    let resolvido = false;
+    const fim = v => { if (!resolvido){ resolvido = true; resolve(v); } };
+    openModal('Senha do extrato PDF',
+      `<p class="muted">Este PDF é protegido por senha. Digite a senha do extrato:
+       ela é usada <strong>só agora</strong>, neste aparelho, e <strong>não fica salva</strong>
+       em lugar nenhum.</p>
+       ${incorreta ? '<p class="warn">⚠ A senha anterior não abriu o PDF — tente de novo.</p>' : ''}
+       <label>Senha do PDF<input name="senha" type="password" autocomplete="off"></label>`,
+      async data => { fim(String(data.senha || '')); });
+    const vigia = setInterval(() => { // cancelou o modal -> resolve null
+      if (resolvido){ clearInterval(vigia); return; }
+      if (!document.getElementById('modal-bg')){ clearInterval(vigia); fim(null); }
+    }, 300);
+  });
+}
+async function lerExtratoPdf(file){
+  let senha = undefined;
+  for (let tentativa = 0; tentativa <= 3; tentativa++){
+    try { return await extrairTextoDoPdf(file, senha); }
+    catch (err) {
+      if (err && err.name === 'PasswordException'){
+        if (tentativa === 3)
+          throw new Error('Não consegui abrir o PDF: a senha não conferiu nas tentativas. Confira a senha do extrato e tente de novo.');
+        senha = await pedirSenhaPdf(tentativa > 0);
+        if (senha === null) throw new Error('Abertura do PDF cancelada — nenhum dado foi importado.');
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Não consegui abrir o PDF.');
 }
 function getSession(){ try { return JSON.parse(lsGet(LS.session) || 'null'); } catch { return null; } }
 function assertConfigSegura(cfg){
@@ -855,14 +906,15 @@ function listaImportacoes(){
     }).join('');
 }
 function vImportacoes(){
-  return `<section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
+  return `<section class="card"><h2>Importar extrato (CSV, PDF do C6 ou texto colado)</h2>
     <p class="muted">CSV do PicPay (Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento),
     CSV do Bradesco (Data;Histórico;Docto.;Crédito;Débito — sugere a conta bradesco naty),
+    <strong>PDF do C6 Bank</strong> (o extrato que o C6 gera — se tiver senha, o app pede na hora,
+    usa só pra abrir e <strong>não salva</strong>; sugere a conta c6 naty),
     CSV genérico (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
-    Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
-    PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
+    Mostra a prévia com duplicados marcados e só grava depois que você confirmar.</p>
     <label>Conta padrão<select id="import-conta">${contas().length ? optionsHTML(contas(),importContaPadrao || contas()[0]) : '<option value="">Cadastre uma conta primeiro</option>'}</select></label>
-    <label>Arquivo CSV<input type="file" id="import-csv" accept=".csv,text/csv,text/plain"></label>
+    <label>Arquivo CSV ou PDF<input type="file" id="import-csv" accept=".csv,.pdf,text/csv,text/plain,application/pdf"></label>
     <label>Ou cole as linhas<textarea id="import-texto" rows="4" placeholder="15/12/2026 Mercado -250,50">${esc(importTexto)}</textarea></label>
     ${importArquivoNome ? `<p class="muted">Arquivo: ${esc(importArquivoNome)}</p>` : ''}
     <div class="toolbar"><button class="btn" data-act="preview-import">Ver prévia</button></div>
@@ -2024,6 +2076,12 @@ document.addEventListener('click', async (e) => {
       const bn = contas().find(c => normalize(c) === 'bradesco naty');
       if (bn) conta = bn;
     }
+    // C6 (PDF): sugere a conta "c6 naty" (ou a primeira conta C6), sem forçar.
+    if (isC6Extrato(texto) && !importContaManual) {
+      const c6 = contas().find(c => normalize(c) === 'c6 naty') ||
+        contas().find(c => normalize(c).includes('c6'));
+      if (c6) conta = c6;
+    }
     importContaPadrao = conta;
     if (!texto.trim()){
       import2Out = '<p class="warn">⚠ Cole as linhas do extrato ou escolha o arquivo CSV primeiro.</p>';
@@ -2033,27 +2091,41 @@ document.addEventListener('click', async (e) => {
       import2Preview = previewImportText(state, texto, { contaPadrao:conta });
       import2Out = `<p><strong>Prévia:</strong> ${import2Preview.novos} novo(s) · ${import2Preview.duplicados} duplicado(s) (ignorados)${import2Preview.revisar ? ' · ' + import2Preview.revisar + ' para revisar (não entram)' : ''}</p>
         ${import2Preview.formato === 'bradesco' ? `<p class="muted">🏦 Extrato <strong>Bradesco</strong> detectado — conta sugerida: <strong>${esc(conta || 'nenhuma')}</strong> (dá pra trocar em cada lançamento abaixo). Crédito entrou como Entrada e Débito como Saída.</p>` : ''}
-        ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento; Bradesco: Data;Histórico;Docto.;Crédito;Débito) ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
+        ${import2Preview.formato === 'c6' ? (()=>{ const its = import2Preview.itens;
+          const se = money(its.filter(i=>i.Tipo==='Entrada').reduce((a,i)=>a+amount(i.Valor),0));
+          const ss = money(its.filter(i=>i.Tipo==='Saída').reduce((a,i)=>a+amount(i.Valor),0));
+          const t = import2Preview.totaisExtrato;
+          const conf = !t ? '' : (money(t.entradas)===se && money(t.saidas)===ss)
+            ? `<br><span class="pos">✓ A soma confere com o cabeçalho do extrato (entradas ${fmt(se)} · saídas ${fmt(ss)}).</span>`
+            : `<br><span class="warn">⚠ A soma da prévia (entradas ${fmt(se)} · saídas ${fmt(ss)}) difere do cabeçalho do extrato (entradas ${fmt(t.entradas)} · saídas ${fmt(t.saidas)}).</span>`;
+          return `<p class="muted">🏦 Extrato <strong>C6 Bank</strong> detectado${import2Preview.periodo ? ' — período ' + fmtDate(import2Preview.periodo.ini) + ' a ' + fmtDate(import2Preview.periodo.fim) : ''} · conta sugerida: <strong>${esc(conta || 'nenhuma')}</strong> (dá pra trocar em cada lançamento abaixo).${conf}</p>`; })() : ''}
+        ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento; Bradesco: Data;Histórico;Docto.;Crédito;Débito), o PDF do C6 Bank ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
         ${import2Preview.erros.slice(0,10).map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
         ${import2Preview.erros.length > 10 ? `<p class="warn">⚠ …e mais ${import2Preview.erros.length - 10} linha(s) não reconhecida(s).</p>` : ''}
         <p class="muted">Confira e ajuste categoria, conta, forma, responsável e status de cada lançamento antes de confirmar:</p>
-        ${import2Preview.itens.slice(0,200).map((i,idx)=>`<div style="padding:10px 0;border-bottom:1px solid var(--line)">
-          <div class="row" style="border:0;padding:0"><div><div class="t">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
-          <div class="s">${fmtDate(i.Data)}${i.motivoRevisao ? ' · ' + esc(i.motivoRevisao) : ''}</div></div>
-          <div class="amt ${i.Tipo==='Entrada'?'pos':'neg'}">${fmt(i.Valor)}</div></div>
-          ${i.duplicado || i.revisar ? '' : `<div class="frow">
-            <div><label>Categoria<select data-imp-idx="${idx}" data-imp-field="Categoria">${optionsHTML(cats(i.Tipo==='Entrada'?'Entrada':'Saída'),i.Categoria||'')}</select></label>
-            <label class="muted" style="font-weight:400">ou digite uma nova categoria<input data-imp-idx="${idx}" data-imp-field="Categoria" autocomplete="off" placeholder="deixe vazio para usar a lista"></label></div>
-            <label>Conta<select data-imp-idx="${idx}" data-imp-field="Conta">${optionsHTML(contas(),i.Conta||'')}</select></label></div>
-          <div class="frow">
+        <div class="imp-list">
+        ${import2Preview.itens.slice(0,200).map((i,idx)=>`<article class="imp-card${i.duplicado || i.revisar ? ' off' : ''}">
+          <div class="imp-top"><span class="imp-data">${fmtDate(i.Data)}</span>
+          <span class="imp-amt ${i.Tipo==='Entrada'?'pos':'neg'}">${i.Tipo==='Entrada'?'+':'−'} ${fmt(i.Valor)}</span></div>
+          <div class="imp-desc">${esc(i.Descricao)}${i.duplicado?' <span class="chip">duplicado</span>':''}${i.revisar?' <span class="chip">revisar</span>':''}</div>
+          ${i.motivoRevisao ? `<div class="imp-motivo">${esc(i.motivoRevisao)}</div>` : ''}
+          ${i.Observacoes ? `<div class="imp-obs">${esc(i.Observacoes)}</div>` : ''}
+          ${i.duplicado || i.revisar ? '' : `<div class="imp-fields">
+            <label>Categoria<select data-imp-idx="${idx}" data-imp-field="Categoria">${optionsHTML(cats(i.Tipo==='Entrada'?'Entrada':'Saída'),i.Categoria||'')}</select></label>
+            <label>Nova categoria (opcional)<input data-imp-idx="${idx}" data-imp-field="Categoria" autocomplete="off" placeholder="só se não estiver na lista"></label>
+            <label>Conta<select data-imp-idx="${idx}" data-imp-field="Conta">${optionsHTML(contas(),i.Conta||'')}</select></label>
             <label>Tipo<select data-imp-idx="${idx}" data-imp-field="Tipo">${optionsHTML(['Entrada','Saída'],i.Tipo)}</select></label>
-            <label>Forma de pagamento<select data-imp-idx="${idx}" data-imp-field="FormaPagamento">${optionsHTML(FORMAS_PAGAMENTO,i.FormaPagamento||'')}</select></label></div>
-          <div class="frow">
+            <label>Forma de pagamento<select data-imp-idx="${idx}" data-imp-field="FormaPagamento">${optionsHTML(FORMAS_PAGAMENTO,i.FormaPagamento||'')}</select></label>
             <label>Responsável<select data-imp-idx="${idx}" data-imp-field="Responsavel">${optionsHTML(responsaveis(),i.Responsavel||'Familiar')}</select></label>
-            <label>Status<select data-imp-idx="${idx}" data-imp-field="Status">${optionsHTML(['Pago','Recebido','Pendente','Cancelado'],i.Status||'Pago')}</select></label></div>`}
-          </div>`).join('')}
+            <label>Status<select data-imp-idx="${idx}" data-imp-field="Status">${optionsHTML(['Pago','Recebido','Pendente','Cancelado'],i.Status||'Pago')}</select></label>
+          </div>`}
+          </article>`).join('')}
+        </div>
         ${import2Preview.itens.length > 200 ? '<p class="warn">⚠ Mostrando os 200 primeiros para edição; os demais entram com a categoria sugerida.</p>' : ''}
-        ${import2Preview.novos ? '<div class="toolbar" style="margin-top:10px"><button class="btn primary" data-act="confirm-import">Confirmar importação</button></div>' : ''}`;
+        <div class="imp-actions">
+          ${import2Preview.novos ? '<button class="btn primary" data-act="confirm-import">Confirmar importação</button>' : ''}
+          <button class="btn ghost" data-act="cancel-import">Cancelar</button>
+        </div>`;
     } catch (err) {
       import2Preview = null;
       import2Out = `<p class="neg"><strong>✗ Não consegui ler esse extrato:</strong> ${esc(err.message || err)}</p>
@@ -2064,11 +2136,16 @@ document.addEventListener('click', async (e) => {
     document.getElementById('import2-out')?.scrollIntoView({ behavior:'smooth', block:'center' });
   }
   if (act === 'confirm-planilha-import'){ await confirmarImportacaoPlanilha(); return; }
+  if (act === 'cancel-import'){
+    import2Preview = null; import2Out = ''; render();
+    toast('Prévia descartada — nada foi importado.');
+  }
   if (act === 'confirm-import'){
     if (!import2Preview){ toast('Toque em Ver prévia primeiro.', true); return; }
     try {
       const lote = { ID:uid(), Arquivo:importArquivoNome || 'extrato colado',
-        Origem:import2Preview.formato === 'bradesco' ? 'Bradesco' : 'CSV',
+        Origem:import2Preview.formato === 'bradesco' ? 'Bradesco'
+          : import2Preview.formato === 'c6' ? 'C6 Bank' : 'CSV',
         Quantidade:0, ValorTotal:0, DataImportacao:new Date().toISOString(),
         Responsavel:userEmail || 'Familiar' };
       const r = applyImport(state, import2Preview, { idGen:uid, importacaoId:lote.ID });
@@ -2141,10 +2218,13 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'global-month' && /^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value)){ month = e.target.value; render(); }
   if (e.target.id === 'import-file' && e.target.files?.[0]) previewImport(e.target.files[0]);
   if (e.target.id === 'import-csv' && e.target.files?.[0]){
-    importArquivoNome = e.target.files[0].name; importContaManual = false;
-    lerArquivoTexto(e.target.files[0]).then(t => { importTexto = t;
+    const file = e.target.files[0];
+    importArquivoNome = file.name; importContaManual = false;
+    const ehPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+    const leitor = ehPdf ? lerExtratoPdf(file) : lerArquivoTexto(file);
+    leitor.then(t => { importTexto = t;
       const ta = document.getElementById('import-texto');
-      if (ta) ta.value = t; toast('Arquivo lido — toque em Ver prévia.'); })
+      if (ta) ta.value = t; toast(ehPdf ? 'PDF lido — toque em Ver prévia.' : 'Arquivo lido — toque em Ver prévia.'); })
       .catch(err => { import2Out = `<p class="neg"><strong>✗ Não consegui ler o arquivo:</strong> ${esc(err.message || err)}</p>`;
         render(); toast('Erro ao ler o arquivo: ' + (err.message || err), true); });
   }

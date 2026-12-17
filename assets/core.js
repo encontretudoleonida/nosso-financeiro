@@ -1682,10 +1682,168 @@ export function previewImportBradesco(state, text, { contaPadrao = '' } = {}) {
     duplicados: itens.filter(i => i.duplicado).length,
     revisar: itens.filter(i => i.revisar && !i.duplicado).length };
 }
+// ---------- C6 Bank: parser PRÓPRIO do extrato em PDF (não mexe no PicPay) ----------
+// O C6 só exporta PDF (protegido por senha, que o app pede na hora e NÃO
+// salva). O app extrai o texto com o PDF.js e este parser lê o texto.
+// Formato real do PDF: cabeçalho "Extrato da conta", titular, "Agência: 1 •
+// Conta: NNN", período "01/12/2026 a 16/12/2026", resumo do mês
+// "Entradas: R$ X • Saídas: R$ Y" e a tabela com colunas Data da transação /
+// Data de processamento / Tipo / Descrição / Valor. As datas da tabela são
+// SÓ dia/mês — o ano vem do período do cabeçalho. Valor positivo = Entrada,
+// "-R$" = Saída. Linhas "Saldo contábil do dia ..." são ignoradas.
+// REGRA do Bryan: a descrição é capturada COMPLETA, sem truncar — se ela
+// quebrar em várias linhas no PDF, junta tudo até aparecer o valor.
+const C6_TIPOS = [
+  'Transferência entre contas', 'Débito de Cartão', 'Crédito de Cartão',
+  'Pagamento de Boleto', 'Pagamento de Fatura', 'Depósito por Boleto',
+  'Débito Automático', 'Entrada PIX', 'Saída PIX', 'Entrada TED', 'Saída TED',
+  'Entrada DOC', 'Saída DOC', 'Transferência Recebida', 'Transferência Enviada',
+  'Depósito', 'Transferência', 'Saque', 'Tarifa', 'Rendimento', 'Estorno',
+  'Aplicação', 'Resgate', 'Compra', 'Venda'
+].sort((a, b) => b.length - a.length);
+export function isC6Extrato(text) {
+  const t = normalize(text);
+  return t.includes('saldo contabil do dia') ||
+    (t.includes('extrato da conta') && t.includes('c6 bank')) ||
+    (t.includes('data da transacao') && t.includes('data de processamento') && t.includes('c6'));
+}
+/** Itens de texto do PDF.js ({str, x, y} ou {str, transform}) -> texto com
+ * uma linha visual por linha, na ordem de leitura. Puro e testável. */
+export function pdfItemsToText(paginas) {
+  const saida = [];
+  (paginas || []).forEach(itens => {
+    const pts = (itens || []).map(it => ({
+      str: String((it && it.str) || ''),
+      x: it && it.transform ? Number(it.transform[4]) : Number(it && it.x) || 0,
+      y: it && it.transform ? Number(it.transform[5]) : Number(it && it.y) || 0
+    })).filter(p => p.str.trim());
+    pts.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+    let linha = [], yLinha = null;
+    const fecha = () => {
+      if (linha.length) saida.push(linha.sort((a, b) => a.x - b.x)
+        .map(p => p.str.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' '));
+      linha = [];
+    };
+    pts.forEach(p => {
+      if (yLinha === null || Math.abs(p.y - yLinha) <= 3) { linha.push(p); yLinha = p.y; }
+      else { fecha(); linha = [p]; yLinha = p.y; }
+    });
+    fecha();
+  });
+  return saida.join('\n');
+}
+export function previewImportC6(state, text, { contaPadrao = '' } = {}) {
+  const bruto = String(text || '');
+  const itens = [], erros = [];
+  // Período do cabeçalho: "01/12/2026 a 16/12/2026" ou "( 01/12/2026 - 16/12/2026 )"
+  let ini = '', fim = '';
+  const mPer = bruto.match(/(\d{2}\/\d{2}\/\d{4})\s*a\s*(\d{2}\/\d{2}\/\d{4})/) ||
+    bruto.match(/\(\s*(\d{2}\/\d{2}\/\d{4})\s*-\s*(\d{2}\/\d{2}\/\d{4})\s*\)/);
+  if (mPer) { ini = parseDataFlex(mPer[1]); fim = parseDataFlex(mPer[2]); }
+  if (!ini) { // reserva: ano da linha "Exportado em 16/12/26"
+    const mExp = bruto.match(/Exportado em\s*\d{2}\/\d{2}\/(\d{2,4})/);
+    if (mExp) { const a = mExp[1].length === 2 ? '20' + mExp[1] : mExp[1]; ini = a + '-01-01'; fim = a + '-12-31'; }
+  }
+  const anoDa = mes => {
+    if (!ini || !fim) return new Date().getFullYear();
+    const yi = Number(ini.slice(0, 4)), yf = Number(fim.slice(0, 4));
+    if (yi === yf) return yi;
+    return mes >= Number(ini.slice(5, 7)) ? yi : yf;
+  };
+  // Totais do cabeçalho do mês (pra conferência contra a soma dos itens)
+  const mEnt = bruto.match(/Entradas:\s*R\$\s*([\d.]+,\d{2})/);
+  const mSai = bruto.match(/Saídas:\s*R\$\s*([\d.]+,\d{2})/);
+  const totaisExtrato = (mEnt || mSai) ? {
+    entradas: mEnt ? amount(mEnt[1]) : 0, saidas: mSai ? amount(mSai[1]) : 0 } : null;
+  // Conta sugerida: "c6 naty" (titular do extrato) ou a primeira conta C6;
+  // contaPadrao explícita (escolhida pelo Bryan) sempre vence.
+  const contasC6 = ((state && state.Contas) || []);
+  const contaSugerida = (contasC6.find(c => normalize(c.Nome) === 'c6 naty') ||
+    contasC6.find(c => normalize(c.Nome).includes('c6')) || {}).Nome || '';
+  const conta = contaPadrao || contaSugerida;
+  const reInicio = /^(\d{2})\/(\d{2})\s+(\d{2})\/(\d{2})\s+(.+)$/;
+  const reValor = /(-)?\s*R\$\s*([\d.]+,\d{2})\s*$/;
+  let pend = null; // lançamento em montagem (descrição pode quebrar em linhas)
+  const fechaPend = () => {
+    if (!pend) return;
+    const corpo = pend.partes.join(' ').replace(/\s+/g, ' ').trim();
+    const mv = corpo.match(reValor);
+    if (!mv) {
+      erros.push('Lançamento C6 de ' + pend.dataTxt + ' sem valor reconhecido — ignorado: ' +
+        corpo.slice(0, 60));
+      pend = null; return;
+    }
+    const valor = amount(mv[2]) * (mv[1] ? -1 : 1);
+    let resto = corpo.replace(reValor, '').trim();
+    // Separa o Tipo C6 da descrição; a descrição fica COMPLETA, sem corte.
+    let tipoC6 = '';
+    const nResto = normalize(resto);
+    for (const t of C6_TIPOS) {
+      const nt = normalize(t);
+      if (nResto === nt || nResto.startsWith(nt + ' ')) {
+        tipoC6 = t;
+        resto = resto.slice(t.length).trim() || resto;
+        break;
+      }
+    }
+    const desc = resto;
+    const data = anoDa(pend.mes) + '-' + String(pend.mes).padStart(2, '0') + '-' +
+      String(pend.dia).padStart(2, '0');
+    if (!isValidDateStr(data) || !desc || !isFinite(valor) || valor === 0) {
+      erros.push('Lançamento C6 inválido em ' + pend.dataTxt + ' — ignorado.');
+      pend = null; return;
+    }
+    const dataProc = anoDa(pend.mesProc) + '-' + String(pend.mesProc).padStart(2, '0') +
+      '-' + String(pend.diaProc).padStart(2, '0');
+    const forma = /pix/.test(normalize(tipoC6)) ? 'Pix'
+      : tipoC6 === 'Débito de Cartão' ? 'Débito'
+      : /boleto/.test(normalize(tipoC6)) ? 'Boleto'
+      : /ted|doc|transferencia/.test(normalize(tipoC6)) ? 'Transferência' : 'Importação';
+    itens.push({ Data: data, Descricao: desc, Tipo: valor > 0 ? 'Entrada' : 'Saída',
+      Valor: money(Math.abs(valor)),
+      Categoria: (suggestCategory(desc, state, conta) || {}).categoria || '',
+      Conta: conta, Status: 'Pago', DataEfetivacao: data, FormaPagamento: forma,
+      Observacoes: [tipoC6 ? 'Tipo C6: ' + tipoC6 : '',
+        dataProc !== data ? 'Processamento: ' + dataProc : ''].filter(Boolean).join(' · '),
+      revisar: false, motivoRevisao: '' });
+    pend = null;
+  };
+  bruto.replace(/\r\n?/g, '\n').split('\n').forEach(raw => {
+    const l = String(raw || '').trim();
+    if (!l) return;
+    const nl = normalize(l);
+    if (nl.startsWith('saldo contabil do dia')) { fechaPend(); return; }
+    const mi = l.match(reInicio);
+    if (mi) {
+      fechaPend();
+      pend = { dia: mi[1], mes: mi[2], diaProc: mi[3], mesProc: mi[4],
+        dataTxt: mi[1] + '/' + mi[2], partes: [mi[5]] };
+      if (reValor.test(mi[5])) fechaPend();
+      return;
+    }
+    // Linha de continuação: é o resto de uma descrição quebrada — junta
+    // inteira no lançamento pendente até aparecer o valor no fim.
+    if (pend) {
+      pend.partes.push(l);
+      if (reValor.test(l)) fechaPend();
+    }
+    // Fora de lançamento, é cabeçalho/rodapé do PDF: ignora.
+  });
+  fechaPend();
+  if (!itens.length && !erros.length)
+    erros.push('Nenhum lançamento reconhecido no extrato C6 (confira se o PDF é do C6 Bank).');
+  marcarDuplicadosImportacao(state, itens);
+  return { itens, erros, formato: 'c6',
+    periodo: ini && fim ? { ini, fim } : null, totaisExtrato, contaSugerida,
+    novos: itens.filter(i => !i.duplicado && !i.revisar).length,
+    duplicados: itens.filter(i => i.duplicado).length,
+    revisar: itens.filter(i => i.revisar && !i.duplicado).length };
+}
 export function previewImportText(state, text, { contaPadrao = '' } = {}) {
   // Bradesco tem parser próprio (Crédito/Débito em colunas separadas);
-  // PicPay e o genérico seguem intocados abaixo.
+  // C6 tem parser próprio (texto do PDF); PicPay e o genérico intocados.
   if (isBradescoCsv(text)) return previewImportBradesco(state, text, { contaPadrao });
+  if (isC6Extrato(text)) return previewImportC6(state, text, { contaPadrao });
   const rows = parseCsvRows(text);
   const itens = [], erros = [];
   const header = rows.length ? rows[0].map(h => normalize(h)) : [];

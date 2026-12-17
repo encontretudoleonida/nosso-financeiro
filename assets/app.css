@@ -185,3 +185,23 @@ border-radius:10px;z-index:1100;font-size:12px;max-width:90vw}
 .budget-source-box.saldo{border-left:4px solid var(--green)}
 .budget-source-box.credito{border-left:4px solid #2476c7}
 @media(max-width:640px){.budget-sources{grid-template-columns:1fr}}
+
+/* prévia de importação (pedido do Bryan): um cartão por lançamento,
+   pensado pro celular — campos grandes e tocáveis, valor/tipo em destaque,
+   sem rolagem horizontal e Confirmar/Cancelar sempre acessíveis (barra fixa) */
+.imp-list{display:flex;flex-direction:column;gap:12px;margin-top:10px}
+.imp-card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px;min-width:0}
+.imp-card.off{opacity:.62}
+.imp-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.imp-data{font-size:12px;font-weight:bold;color:var(--muted)}
+.imp-amt{font-size:21px;font-weight:bold;white-space:nowrap}
+.imp-desc{font-weight:600;color:#26395f;overflow-wrap:anywhere;margin-top:3px;font-size:15px;line-height:1.35}
+.imp-motivo{color:var(--amber);font-size:12px;margin-top:4px;overflow-wrap:anywhere}
+.imp-obs{color:var(--muted);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.imp-fields{display:grid;grid-template-columns:1fr;gap:2px;margin-top:10px}
+.imp-fields label{margin-bottom:8px}
+.imp-fields select,.imp-fields input{min-height:48px}
+@media(min-width:640px){.imp-fields{grid-template-columns:1fr 1fr;gap:2px 14px}}
+.imp-actions{position:sticky;bottom:0;z-index:6;display:flex;gap:10px;
+  padding:10px 0 calc(10px + env(safe-area-inset-bottom));background:var(--bg)}
+.imp-actions .btn{flex:1;min-height:52px;font-size:15px;border-radius:12px}
