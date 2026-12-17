@@ -1,0 +1,34 @@
+name: Publicar frontend
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extrair e publicar
+        run: |
+          set -euo pipefail
+          unzip -l nosso-financeiro-v3-github-pages.zip
+          rm -rf /tmp/pacote
+          mkdir -p /tmp/pacote
+          unzip -o nosso-financeiro-v3-github-pages.zip -d /tmp/pacote
+          if [ ! -f /tmp/pacote/index.html ]; then
+            top=$(find /tmp/pacote -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            count=$(find /tmp/pacote -mindepth 1 -maxdepth 1 | wc -l)
+            if [ "$count" -eq 1 ] && [ -f "$top/index.html" ]; then
+              shopt -s dotglob
+              mv "$top"/* /tmp/pacote/
+              rmdir "$top"
+            fi
+          fi
+          test -f /tmp/pacote/index.html
+          cp -a /tmp/pacote/. .
+          rm -f nosso-financeiro-v3-github-pages.zip .github/workflows/publicar-frontend.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Importacao C6 PDF e previa mobile"
+          git push
