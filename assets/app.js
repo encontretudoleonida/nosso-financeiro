@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isBradescoCsv, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
@@ -27,7 +27,7 @@ let cacheAt = null; let userEmail = '';
 let importPreview = null; let planilhaDados = null; let planilhaBusy = false;
 let import2Out = ''; let import2Preview = null; let recOut = '';
 let importTexto = ''; let importArquivoNome = ''; let importacoesIndisponivel = false;
-let syncStatus = null; let carregandoDados = false; let importContaPadrao = ''; let refreshPromise = null; let lsQuotaAvisado = false; // última sincronização banco -> planilha (tabela sync_status)
+let syncStatus = null; let carregandoDados = false; let importContaPadrao = ''; let importContaManual = false; let refreshPromise = null; let lsQuotaAvisado = false; // última sincronização banco -> planilha (tabela sync_status)
 
 function emptyState(){ return Object.fromEntries(COLLECTIONS.map(c => [c, []])); }
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -857,6 +857,7 @@ function listaImportacoes(){
 function vImportacoes(){
   return `<section class="card"><h2>Importar extrato (CSV ou texto colado)</h2>
     <p class="muted">CSV do PicPay (Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento),
+    CSV do Bradesco (Data;Histórico;Docto.;Crédito;Débito — sugere a conta bradesco naty),
     CSV genérico (Data;Descrição;Valor) ou linhas coladas “dd/mm/aaaa descrição valor”.
     Mostra a prévia com duplicados marcados e só grava depois que você confirmar.
     PDF do banco: exporte o CSV no app do banco ou cole as linhas aqui — leitura de PDF/OCR não roda no navegador.</p>
@@ -2016,7 +2017,14 @@ document.addEventListener('click', async (e) => {
   if (act === 'preview-import'){
     const texto = document.getElementById('import-texto')?.value || '';
     importTexto = texto;
-    const conta = document.getElementById('import-conta')?.value || ''; importContaPadrao = conta;
+    let conta = document.getElementById('import-conta')?.value || '';
+    // Bradesco: sugere a conta "bradesco naty" (sem forçar — se o Bryan já
+    // escolheu outra conta na lista, a escolha dele é que vale).
+    if (isBradescoCsv(texto) && !importContaManual) {
+      const bn = contas().find(c => normalize(c) === 'bradesco naty');
+      if (bn) conta = bn;
+    }
+    importContaPadrao = conta;
     if (!texto.trim()){
       import2Out = '<p class="warn">⚠ Cole as linhas do extrato ou escolha o arquivo CSV primeiro.</p>';
       render(); toast('Cole as linhas ou escolha o arquivo CSV.', true); return;
@@ -2024,7 +2032,8 @@ document.addEventListener('click', async (e) => {
     try {
       import2Preview = previewImportText(state, texto, { contaPadrao:conta });
       import2Out = `<p><strong>Prévia:</strong> ${import2Preview.novos} novo(s) · ${import2Preview.duplicados} duplicado(s) (ignorados)${import2Preview.revisar ? ' · ' + import2Preview.revisar + ' para revisar (não entram)' : ''}</p>
-        ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento) ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
+        ${import2Preview.formato === 'bradesco' ? `<p class="muted">🏦 Extrato <strong>Bradesco</strong> detectado — conta sugerida: <strong>${esc(conta || 'nenhuma')}</strong> (dá pra trocar em cada lançamento abaixo). Crédito entrou como Entrada e Débito como Saída.</p>` : ''}
+        ${!import2Preview.itens.length ? '<p class="warn">⚠ Nenhum lançamento foi reconhecido nesse texto. Confira se é o CSV do banco (PicPay: Data, Hora, Tipo, Origem / Destino, Valor, Forma de pagamento; Bradesco: Data;Histórico;Docto.;Crédito;Débito) ou linhas “dd/mm/aaaa descrição valor”.</p>' : ''}
         ${import2Preview.erros.slice(0,10).map(x=>`<p class="warn">⚠ ${esc(x)}</p>`).join('')}
         ${import2Preview.erros.length > 10 ? `<p class="warn">⚠ …e mais ${import2Preview.erros.length - 10} linha(s) não reconhecida(s).</p>` : ''}
         <p class="muted">Confira e ajuste categoria, conta, forma, responsável e status de cada lançamento antes de confirmar:</p>
@@ -2058,7 +2067,8 @@ document.addEventListener('click', async (e) => {
   if (act === 'confirm-import'){
     if (!import2Preview){ toast('Toque em Ver prévia primeiro.', true); return; }
     try {
-      const lote = { ID:uid(), Arquivo:importArquivoNome || 'extrato colado', Origem:'CSV',
+      const lote = { ID:uid(), Arquivo:importArquivoNome || 'extrato colado',
+        Origem:import2Preview.formato === 'bradesco' ? 'Bradesco' : 'CSV',
         Quantidade:0, ValorTotal:0, DataImportacao:new Date().toISOString(),
         Responsavel:userEmail || 'Familiar' };
       const r = applyImport(state, import2Preview, { idGen:uid, importacaoId:lote.ID });
@@ -2092,7 +2102,7 @@ document.addEventListener('click', async (e) => {
     }
     lsDel(LS.session); lsDel(LS.mode); lsDel(LS.cache);
     mode=''; state=emptyState(); userEmail=''; view='dashboard'; sidebarOpen=false;
-    import2Preview=null; import2Out=''; importTexto=''; importArquivoNome=''; importContaPadrao='';
+    import2Preview=null; import2Out=''; importTexto=''; importArquivoNome=''; importContaPadrao=''; importContaManual=false;
     planilhaDados=null; importPreview=null; recOut=''; extratoConta=''; syncStatus=null;
     lf={ ...LF_VAZIO }; cf={ ...CF_VAZIO }; render();
   }
@@ -2120,6 +2130,7 @@ document.addEventListener('change', (e) => {
     return;
   }
   if (e.target.id === 'import-texto') importTexto = e.target.value;
+  if (e.target.id === 'import-conta') importContaManual = true;
   if (e.target.dataset && e.target.dataset.lf){ lf[e.target.dataset.lf] = e.target.value; render(); }
   if (e.target.dataset && e.target.dataset.cf){ cf[e.target.dataset.cf] = e.target.value; render(); }
   if (e.target.id === 'bills-days'){ billsDays = Number(e.target.value) || 30; render(); }
@@ -2130,7 +2141,7 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'global-month' && /^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value)){ month = e.target.value; render(); }
   if (e.target.id === 'import-file' && e.target.files?.[0]) previewImport(e.target.files[0]);
   if (e.target.id === 'import-csv' && e.target.files?.[0]){
-    importArquivoNome = e.target.files[0].name;
+    importArquivoNome = e.target.files[0].name; importContaManual = false;
     lerArquivoTexto(e.target.files[0]).then(t => { importTexto = t;
       const ta = document.getElementById('import-texto');
       if (ta) ta.value = t; toast('Arquivo lido — toque em Ver prévia.'); })

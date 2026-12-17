@@ -1561,10 +1561,11 @@ export function lancamentosCsv(state, ym) {
   return '\uFEFF' + linhas.join('\n');
 }
 // Importação CSV genérico / PicPay / texto colado, com prévia e dedup (paridade v2).
-function parseCsvRows(text) {
+function parseCsvRows(text, delimForcado) {
   const linhas = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n').filter(l => l.trim());
   if (!linhas.length) return [];
-  const delim = (linhas[0].match(/;/g) || []).length >= (linhas[0].match(/,/g) || []).length ? ';' : ',';
+  const delim = delimForcado ||
+    ((linhas[0].match(/;/g) || []).length >= (linhas[0].match(/,/g) || []).length ? ';' : ',');
   return linhas.map(linha => {
     const cols = []; let atual = '', aspas = false;
     for (let i = 0; i < linha.length; i++) {
@@ -1591,7 +1592,100 @@ function parseDataFlex(s) {
     out = '20' + m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0');
   return isValidDateStr(out) ? out : '';
 }
+// ---------- Bradesco: parser PRÓPRIO do extrato CSV (não mexe no PicPay) ----------
+// Formato real que o Bradesco gera: 1ª linha "Extrato de: Ag: ... | Conta: ..."
+// (ignorada), cabeçalho "Data;Histórico;Docto.;Crédito (R$);Débito (R$);Saldo (R$)",
+// delimitador ';', valores pt-BR com milhar (5.050,00). Crédito preenchido =
+// Entrada, Débito preenchido = Saída; descrição = Histórico e o Docto. vai nas
+// observações. Rodapé (linhas vazias, "Os dados acima tem como base...",
+// seção "Lançamentos periódicos" e linha Total) é ignorado.
+function cabecalhoBradesco(cols) {
+  const h = (cols || []).map(c => normalize(c));
+  const iData = h.indexOf('data');
+  const iHist = h.findIndex(c => c.startsWith('historico'));
+  const iDocto = h.findIndex(c => c.startsWith('docto'));
+  const iCred = h.findIndex(c => c.startsWith('credito'));
+  const iDeb = h.findIndex(c => c.startsWith('debito'));
+  if (iData < 0 || iHist < 0 || iCred < 0 || iDeb < 0) return null;
+  return { iData, iHist, iDocto, iCred, iDeb };
+}
+export function isBradescoCsv(text) {
+  return parseCsvRows(text, ';').some(cols => !!cabecalhoBradesco(cols));
+}
+function marcarDuplicadosImportacao(state, itens) {
+  const chaveDup = (data, desc, valor, tipo, conta) =>
+    String(data).slice(0, 10) + '|' + normalize(desc) + '|' + money(valor) +
+    '|' + normalize(tipo) + '|' + normalize(conta);
+  const existentes = new Set(((state && state.Lancamentos) || [])
+    .filter(l => !isCancelled(l.Status))
+    .map(l => chaveDup(l.Data, l.Descricao, l.Valor, l.Tipo, l.Conta)));
+  const vistosArquivo = new Set();
+  itens.forEach(it => {
+    const chaveArquivo = chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, it.Conta);
+    const repetidoArquivo = vistosArquivo.has(chaveArquivo);
+    vistosArquivo.add(chaveArquivo);
+    it.duplicado = repetidoArquivo || existentes.has(chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, it.Conta)) ||
+      (!it.Conta && [...existentes].some(k => k.startsWith(
+        chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, '').slice(0, -1))));
+  });
+}
+export function previewImportBradesco(state, text, { contaPadrao = '' } = {}) {
+  const rows = parseCsvRows(text, ';');
+  const itens = [], erros = [];
+  let cab = null, inicio = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const c = cabecalhoBradesco(rows[i]);
+    if (c) { cab = c; inicio = i + 1; break; }
+  }
+  if (!cab) {
+    return { itens, erros: ['Cabeçalho do extrato Bradesco não encontrado (Data;Histórico;Docto.;Crédito;Débito).'],
+      novos: 0, duplicados: 0, revisar: 0, formato: 'bradesco' };
+  }
+  // Conta sugerida: "bradesco naty" quando existe; uma contaPadrao explícita
+  // (escolhida pelo Bryan) sempre vence — a sugestão nunca força.
+  const contaBrad = ((state && state.Contas) || [])
+    .find(c => normalize(c.Nome) === 'bradesco naty');
+  const conta = contaPadrao || (contaBrad ? contaBrad.Nome : '');
+  for (let i = inicio; i < rows.length; i++) {
+    const cols = rows[i];
+    const junta = normalize(cols.join(' '));
+    // Rodapé do extrato: para aqui e ignora tudo o que vem depois.
+    if (junta.startsWith('os dados acima') || junta.includes('lancamentos periodicos') ||
+        cabecalhoBradesco(cols)) break;
+    const data = parseDataFlex(cols[cab.iData]);
+    if (!data) {
+      if (cols.some(c => normalize(c) === 'total')) break; // linha ";;Total;..."
+      if (!cols.some(c => String(c || '').trim())) continue; // linha só de ';'
+      erros.push('Linha ' + (i + 1) + ' do Bradesco sem data válida — ignorada.');
+      continue;
+    }
+    const desc = String(cols[cab.iHist] || '').trim();
+    const cred = amount(cols[cab.iCred]), deb = amount(cols[cab.iDeb]);
+    const liquido = (isFinite(cred) ? cred : 0) - (isFinite(deb) ? deb : 0);
+    if (!desc || liquido === 0) {
+      erros.push('Linha ' + (i + 1) + ' do Bradesco inválida (histórico/crédito/débito).');
+      continue;
+    }
+    const tipo = liquido > 0 ? 'Entrada' : 'Saída';
+    const docto = cab.iDocto >= 0 ? String(cols[cab.iDocto] || '').trim() : '';
+    itens.push({ Data: data, Descricao: desc, Tipo: tipo,
+      Valor: money(Math.abs(liquido)),
+      Categoria: (suggestCategory(desc, state, conta) || {}).categoria || '',
+      Conta: conta, Status: 'Pago', DataEfetivacao: data,
+      FormaPagamento: /pix/.test(normalize(desc)) ? 'Pix' : 'Importação',
+      Observacoes: docto ? 'Docto. ' + docto : '',
+      revisar: false, motivoRevisao: '' });
+  }
+  marcarDuplicadosImportacao(state, itens);
+  return { itens, erros, formato: 'bradesco',
+    novos: itens.filter(i => !i.duplicado && !i.revisar).length,
+    duplicados: itens.filter(i => i.duplicado).length,
+    revisar: itens.filter(i => i.revisar && !i.duplicado).length };
+}
 export function previewImportText(state, text, { contaPadrao = '' } = {}) {
+  // Bradesco tem parser próprio (Crédito/Débito em colunas separadas);
+  // PicPay e o genérico seguem intocados abaixo.
+  if (isBradescoCsv(text)) return previewImportBradesco(state, text, { contaPadrao });
   const rows = parseCsvRows(text);
   const itens = [], erros = [];
   const header = rows.length ? rows[0].map(h => normalize(h)) : [];
@@ -1654,21 +1748,7 @@ export function previewImportText(state, text, { contaPadrao = '' } = {}) {
       Observacoes: [tipo, hora].filter(Boolean).join(' - '),
       revisar: !!motivoRevisao, motivoRevisao });
   });
-  const chaveDup = (data, desc, valor, tipo, conta) =>
-    String(data).slice(0, 10) + '|' + normalize(desc) + '|' + money(valor) +
-    '|' + normalize(tipo) + '|' + normalize(conta);
-  const existentes = new Set(((state && state.Lancamentos) || [])
-    .filter(l => !isCancelled(l.Status))
-    .map(l => chaveDup(l.Data, l.Descricao, l.Valor, l.Tipo, l.Conta)));
-  const vistosArquivo = new Set();
-  itens.forEach(it => {
-    const chaveArquivo = chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, it.Conta);
-    const repetidoArquivo = vistosArquivo.has(chaveArquivo);
-    vistosArquivo.add(chaveArquivo);
-    it.duplicado = repetidoArquivo || existentes.has(chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, it.Conta)) ||
-      (!it.Conta && [...existentes].some(k => k.startsWith(
-        chaveDup(it.Data, it.Descricao, it.Valor, it.Tipo, '').slice(0, -1))));
-  });
+  marcarDuplicadosImportacao(state, itens);
   return { itens, erros,
     novos: itens.filter(i => !i.duplicado && !i.revisar).length,
     duplicados: itens.filter(i => i.duplicado).length,
