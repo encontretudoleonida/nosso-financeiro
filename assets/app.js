@@ -1,4 +1,4 @@
-import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isBradescoCsv, isC6Extrato, pdfItemsToText, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento } from './core.js';
+import { amount, money, normalize, budgetSummary, summary, accountBalances, cardStates, gastoPorCategoriaMes, forecastMonths, budgetAlerts, suggestCategory, paymentPlan, monthlySummary, goalProgress, validateLancamento, previewTransferBudgetLimit, transferBudgetLimit, rotuloTipoLimite, addTransfer, settleLancamento, unsettleLancamento, payInvoice, reverseInvoicePayment, buildCardPurchase, statement, generateRecurring, detectRecurring, aporteMeta, suggestBudgets, insights, diagnostico, patrimonioSnapshot, reportData, lancamentosCsv, previewImportText, applyImport, applyCategoryRules, isBradescoCsv, isC6Extrato, pdfItemsToText, isValidDateStr, sanitizeRowForDb, budgetCategories, TO_DB, NUM_FIELDS, rowToItem, faturaRestante, faturaPagaValor, filterLancamentos, filterComprasCartao, compraValorTotal, editarCompraCartao, excluirCompraCartao, rebuildFaturasCartao, syncCompraDoLancamento, comprasDoLancamento, cadeiaCompra, somaParcelasCompetencia, vencimentoFatura, fonteEditavel, substituirFontesOrcamento, detectarMovimentosInternos } from './core.js';
 
 // ---------- constantes / mapeamento ----------
 const COLLECTIONS = ['Contas','Categorias','Lancamentos','Cartoes','ComprasCartao','Faturas','Orcamentos','OrcamentoFontes','OrcamentoCategorias','Transferencias','Recorrentes','Metas','RegrasCategoria','OrcamentoHistorico','PatrimonioHistorico','Importacoes'];
@@ -515,6 +515,7 @@ function renderGate(){
 // ---------- Início ----------
 function vInicio(){
   const s = safe(()=>summary(state, month), {});
+  const internosDash = safe(()=>detectarMovimentosInternos(state), { ids:new Set() });
   const balances = safe(()=>accountBalances(state), []);
   const saldo = balances.filter(c=>c.Ativa).reduce((a,b)=>a+amount(b.SaldoAtual),0);
   const budgets = safe(()=>budgetSummary(state, month), []);
@@ -533,6 +534,7 @@ function vInicio(){
     <div class="metric-card amber"><div class="metric-top">A pagar</div><div class="metric-value warn">${fmt(s.aPagar)}</div></div>
     <div class="metric-card green"><div class="metric-top">A receber</div><div class="metric-value">${fmt(s.aReceber)}</div></div>
   </div>
+  ${amount(s.entreContasProprias) > 0 ? `<p class="muted" style="margin:0 4px 12px">⇆ entre contas próprias: ${fmt(s.entreContasProprias)} neste mês (fora dos totais)</p>` : ''}
   <section class="card"><h2>Assistente financeiro</h2>
   ${alerts.length ? alerts.map(a=>`<div class="alert ${esc(a.nivel)}"><strong>${esc(a.titulo)}</strong><div class="muted">${esc(a.detalhe)}</div></div>`).join('')
     : '<p class="muted">Nenhum alerta de orçamento neste mês.</p>'}</section>
@@ -559,7 +561,7 @@ function vInicio(){
     <button class="btn small" data-nav="contasapagar">Ver previsão completa</button></section>
   <section class="card"><h2>Últimos lançamentos</h2>
     ${recentes.length ? recentes.map(l=>`<div class="row"><div><div class="t">${esc(l.Descricao||'(sem descrição)')}</div>
-      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · <span class="chip">${esc(l.Status||'')}</span></div></div>
+      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · <span class="chip">${esc(l.Status||'')}</span>${l.ID && internosDash.ids.has(String(l.ID)) ? ' · <span class="chip">entre contas</span>' : ''}</div></div>
       <div class="amt ${l.Tipo==='Entrada'?'pos':l.Tipo==='Saída'?'neg':''}">${l.Tipo==='Saída'?'−':l.Tipo==='Entrada'?'+':''}${fmt(l.Valor)}</div></div>`).join('')
       : '<p class="empty">Nenhum lançamento ainda.</p>'}
     <button class="btn small" data-nav="lancamentos">Ver todos</button></section>`;
@@ -617,8 +619,14 @@ function filtroValor(id, grupo, campo, rotulo, valor){
 // ---------- Lançamentos ----------
 function vLancamentos(){
   const list = filterLancamentos(state.Lancamentos, { ...lf, mes: month });
-  const totE = list.filter(l=>l.Tipo==='Entrada').reduce((a,l)=>a+amount(l.Valor),0);
-  const totS = list.filter(l=>l.Tipo==='Saída').reduce((a,l)=>a+amount(l.Valor),0);
+  // pares entre contas próprias: visíveis na lista (com selo), fora dos totais
+  const internos = safe(()=>detectarMovimentosInternos(state), { ids:new Set(), pares:[] });
+  const ehInterno = l => !!(l.ID && internos.ids.has(String(l.ID)));
+  const totE = list.filter(l=>l.Tipo==='Entrada' && !ehInterno(l)).reduce((a,l)=>a+amount(l.Valor),0);
+  const totS = list.filter(l=>l.Tipo==='Saída' && !ehInterno(l)).reduce((a,l)=>a+amount(l.Valor),0);
+  const idsLista = new Set(list.map(l=>String(l.ID||'')));
+  const paresLista = (internos.pares||[]).filter(p=>idsLista.has(p.saidaId) || idsLista.has(p.entradaId));
+  const totInterno = paresLista.reduce((a,p)=>a+amount(p.valor),0);
   const periodo = lf.de || lf.ate;
   return `<div class="toolbar">
       <button class="btn primary" data-act="new-lanc">+ Novo</button>
@@ -639,11 +647,11 @@ function vLancamentos(){
       <select id="filter-ordem" data-lf="ordem" aria-label="Ordenar lançamentos" title="Ordenação">${optionsHTML(ORDENACOES, lf.ordem)}</select>
       ${filtroAtivo(lf, LF_VAZIO) ? '<button class="btn ghost" data-act="clear-lanc-filters">Limpar filtros</button>' : ''}
     </div>
-    <p class="muted" style="margin:10px 0 0">${list.length} lançamento(s) ${periodo ? 'no período escolhido' : 'em ' + fmtMonth(month)}${filtroAtivo(lf, LF_VAZIO) ? ' com os filtros' : ''} · entradas <strong class="pos">${fmt(totE)}</strong> · saídas <strong class="neg">${fmt(totS)}</strong> · resultado <strong>${fmt(totE-totS)}</strong></p>
+    <p class="muted" style="margin:10px 0 0">${list.length} lançamento(s) ${periodo ? 'no período escolhido' : 'em ' + fmtMonth(month)}${filtroAtivo(lf, LF_VAZIO) ? ' com os filtros' : ''} · entradas <strong class="pos">${fmt(totE)}</strong> · saídas <strong class="neg">${fmt(totS)}</strong> · resultado <strong>${fmt(totE-totS)}</strong>${paresLista.length ? ` · ⇆ entre contas próprias: ${fmt(totInterno)} (fora dos totais)` : ''}</p>
   </section>
   <section class="card">
   ${list.length ? list.map(l=>`<div class="row"><div><div class="t">${esc(l.Descricao||'(sem descrição)')}</div>
-      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · ${esc(l.FormaPagamento||'')}${l.Responsavel?' · '+esc(l.Responsavel):''} · <span class="chip">${esc(l.Status||'')}</span>${l.Vencimento?' · vence '+fmtDate(l.Vencimento):''}</div></div>
+      <div class="s">${fmtDate(l.Data)} · ${esc(l.Categoria||'—')} · ${esc(l.Conta||'—')} · ${esc(l.FormaPagamento||'')}${l.Responsavel?' · '+esc(l.Responsavel):''} · <span class="chip">${esc(l.Status||'')}</span>${ehInterno(l)?' · <span class="chip">entre contas</span>':''}${l.Vencimento?' · vence '+fmtDate(l.Vencimento):''}</div></div>
     <div class="amt ${l.Tipo==='Entrada'?'pos':l.Tipo==='Saída'?'neg':''}">${l.Tipo==='Saída'?'−':l.Tipo==='Entrada'?'+':''}${fmt(l.Valor)}
       <div>${l.TransferenciaID || l.FaturaID ? ''
         : ['Pendente','A pagar','A receber'].includes(l.Status)
@@ -831,10 +839,12 @@ function vRegras(){
 }
 function vRelatorios(){
   const ms = safe(()=>monthlySummary(state, month), {});
+  const internosRep = safe(()=>detectarMovimentosInternos(state), { ids:new Set() });
   const filtrados = state.Lancamentos.filter(l =>
     String(l.Data||'').slice(0,7) === month &&
     ['Pago','Recebido','Efetuado'].includes(l.Status) &&
     !l.TransferenciaID && !String(l.Tipo||'').toLowerCase().includes('transfer') &&
+    !(l.ID && internosRep.ids.has(String(l.ID))) &&
     !(normalize(l.FormaPagamento).startsWith('credito') && l.CartaoID) &&
     (!repCategoria || l.Categoria === repCategoria) &&
     (!repConta || l.Conta === repConta) &&
@@ -851,7 +861,7 @@ function vRelatorios(){
     <div class="frow">
     <label>Conta<select id="rep-conta"><option value="">Todas</option>${optionsHTML(contas(),repConta)}</select></label>
     <label>Cartão<select id="rep-cartao"><option value="">Todos</option>${optionsHTML(cartoesOpts(),repCartao)}</select></label></div>
-    ${filtroAtivo ? `<p class="muted">Com os filtros (só liquidados, sem transferências): ${filtrados.length} lançamento(s) · entradas <strong class="pos">${fmt(fEntradas)}</strong> · saídas <strong class="neg">${fmt(fSaidas)}</strong> · resultado <strong>${fmt(fEntradas-fSaidas)}</strong></p>` : ''}
+    ${filtroAtivo ? `<p class="muted">Com os filtros (só liquidados, sem transferências nem movimentação entre contas): ${filtrados.length} lançamento(s) · entradas <strong class="pos">${fmt(fEntradas)}</strong> · saídas <strong class="neg">${fmt(fSaidas)}</strong> · resultado <strong>${fmt(fEntradas-fSaidas)}</strong></p>` : ''}
     ${repTipo==='porCategoria' ? `<h3>Gastos por categoria</h3>${Object.entries(safe(()=>gastoPorCategoriaMes(state, month),{}))
       .filter(([c])=>!repCategoria || c===repCategoria).sort((a,b)=>amount(b[1])-amount(a[1]))
       .map(([c,v])=>`<div class="row"><span>${esc(c)}</span><span class="amt">${fmt(v)}</span></div>`).join('') || '<p class="empty">Sem gastos no mês.</p>'}` : ''}
@@ -981,7 +991,7 @@ function vExtratos(){
     return `<div class="statement-tx ${cls}">
       <span class="tx-date">${fmtDate(l.Data)}</span>
       <span><b>${esc(l.Descricao || 'Sem descrição')}</b><br>
-      <small>${esc(rotulo)} · ${esc(l.Categoria || 'Sem categoria')}${l.FormaPagamento ? ' · ' + esc(l.FormaPagamento) : ''}</small></span>
+      <small>${esc(rotulo)} · ${esc(l.Categoria || 'Sem categoria')}${l.FormaPagamento ? ' · ' + esc(l.FormaPagamento) : ''}${l.Interno ? ' · entre contas' : ''}</small></span>
       <span>${esc(l.Status || '')}</span>
       <span class="tx-amount ${amount(l.Valor) >= 0 ? 'pos' : 'neg'}">${amount(l.Valor) < 0 ? '− ' : '+ '}${fmt(Math.abs(amount(l.Valor)))}
       <br><small class="muted">saldo ${fmt(l.SaldoApos)}</small>

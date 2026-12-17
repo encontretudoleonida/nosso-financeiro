@@ -8,7 +8,10 @@
  * - Contagem mensal pela data da TRANSAÇÃO (Data), não da efetivação.
  * - Orçamento não filtra por Responsavel.
  * - Transferências entre contas próprias não são entrada nem gasto, mas
- *   movem o saldo de cada conta (pernas).
+ *   movem o saldo de cada conta (pernas). Idem a movimentação interna
+ *   detectada (par saída/entrada do mesmo valor entre contas próprias,
+ *   ex.: salário que cai no Bradesco e vai pro PicPay): fora de todos os
+ *   totais do mês, mas move o saldo e aparece com selo "entre contas".
  * - Lançamento-espelho de cartão (FormaPagamento crédito + CartaoID) não
  *   sai do saldo da conta; quem sai é o pagamento da fatura.
  * - Valor sempre número; parse aceita pt-BR na entrada.
@@ -168,6 +171,7 @@ export function budgetSummary(state, ym) {
     if (!fontesVistas.has(k)) { fontesVistas.add(k); allocations.push(a); }
   });
   const linked = linkedLaunchIds(purchases);
+  const internos = detectarMovimentosInternos(state);
   const amt = x => Math.abs(amount(x.Valor) || 0);
 
   return budgets.map(b => {
@@ -187,7 +191,8 @@ export function budgetSummary(state, ym) {
 
     tx.forEach(x => {
       if (!isSaida(x) || isCancelled(x.Status) || isCardMirror(x) ||
-          isExcludedLancamento(x) || linked.has(String(x.ID || ''))) return;
+          isExcludedLancamento(x) || internos.linhas.has(x) ||
+          linked.has(String(x.ID || ''))) return;
       if (!catSet.has(normalize(x.Categoria))) return;
       const isPaid = isSettled(x.Status) && String(x.Data || x.DataEfetivacao || '').slice(0, 7) === ym;
       const isPend = ['pendente', 'a pagar'].includes(String(x.Status || '').trim().toLowerCase()) &&
@@ -260,16 +265,111 @@ function isTransferOrExcludedSummary(x) {
     isCardMirror(x);
 }
 
+// ---------- movimentação interna (dinheiro que só muda de conta própria) ----------
+// Caso real (dez/2026): o salário da Naty cai no Bradesco e ela manda pro
+// PicPay. Sem detecção, o mesmo dinheiro conta 2x nas entradas (extrato do
+// Bradesco + lançamento no PicPay) e 1x a mais nas saídas (PIX ENVIADO).
+// A regra só exclui dos TOTAIS quando os DOIS lados casam: saída de uma
+// conta própria + entrada em OUTRA conta própria, mesmo valor, datas a
+// ±1 dia e indício de trânsito. Valor sem par continua contando como
+// receita/despesa real. Os pares CONTINUAM movendo o saldo de cada conta
+// (accountBalances/statement não usam esta lista) e visíveis na lista.
+
+/** Nomes/apelidos de titulares a partir das contas e responsáveis do estado. */
+function nomesTitulares(state) {
+  const nomes = new Set();
+  const add = s => normalize(s).split(/\s+/)
+    .forEach(t => { if (t.length >= 4) nomes.add(t); });
+  (state.Contas || []).forEach(c => { add(c.Nome); add(c.Responsavel); });
+  (state.Lancamentos || []).forEach(x => add(x.Responsavel));
+  // palavras genéricas que aparecem em qualquer descrição não são nome
+  ['familiar', 'saldo', 'conta', 'contas', 'dinheiro', 'para', 'pela', 'pelo',
+   'regularizar', 'lancamentos'].forEach(t => nomes.delete(t));
+  if (nomes.has('naty')) { nomes.add('natalya'); nomes.add('natalia'); }
+  return nomes;
+}
+
+/** Indício de trânsito: termo de extrato (PIX ENVIADO/RECEBIDO), "entre
+ * contas", marcador nas observações ou nome do titular na descrição. */
+function indicioTransito(x, nomes) {
+  const texto = normalize([x.Descricao, x.Observacoes].join(' '));
+  if (!texto) return false;
+  if (/pix (enviado|recebido|transfer)/.test(texto) ||
+      texto.includes('entre contas') || texto.includes('transito interno')) return true;
+  return texto.split(/\s+/).some(t => nomes.has(t.replace(/[^a-z]/g, '')));
+}
+
+/** Detecta os pares de movimentação interna.
+ * Retorna { ids:Set<string>, linhas:Set<row>, pares:[{saidaId, entradaId,
+ * valor, dataSaida, dataEntrada, contaSaida, contaEntrada}], total }. */
+export function detectarMovimentosInternos(state) {
+  // caminho rápido: sem entrada/saída em 2+ contas, nenhum par é possível
+  const contasMov = new Set();
+  for (const x of state.Lancamentos || []) {
+    if (isCancelled(x.Status) || !(isEntrada(x) || isSaida(x))) continue;
+    const cn = normalize(x.Conta);
+    if (cn) contasMov.add(cn);
+    if (contasMov.size >= 2) break;
+  }
+  if (contasMov.size < 2) return { ids: new Set(), linhas: new Set(), pares: [], total: 0 };
+  const contas = new Set((state.Contas || []).map(c => normalize(c.Nome)).filter(Boolean));
+  const nomes = nomesTitulares(state);
+  const dataDe = x => String(x.Data || x.DataEfetivacao || '').slice(0, 10);
+  const elegivel = x => !isCancelled(x.Status) && !isCardMirror(x) &&
+    !isExcludedLancamento(x) && (isEntrada(x) || isSaida(x)) &&
+    contas.has(normalize(x.Conta)) && Math.abs(amount(x.Valor) || 0) > 0 &&
+    isValidDateStr(dataDe(x));
+  const diaNum = d => Math.round(Date.parse(d + 'T12:00:00Z') / 86400000);
+  const saidas = [], entradas = [];
+  (state.Lancamentos || []).filter(elegivel).forEach(x => {
+    const item = { x, valor: money(Math.abs(amount(x.Valor))), data: dataDe(x),
+      dia: diaNum(dataDe(x)), contaN: normalize(x.Conta),
+      settled: isSettled(x.Status), hint: indicioTransito(x, nomes) };
+    (isSaida(x) ? saidas : entradas).push(item);
+  });
+  // baldes por valor+status: só compara entrada/saída de mesmo valor
+  const baldes = new Map();
+  entradas.forEach(e => {
+    const k = e.valor + '|' + (e.settled ? '1' : '0');
+    if (!baldes.has(k)) baldes.set(k, []);
+    baldes.get(k).push(e);
+  });
+  const usados = new Set(), ids = new Set(), linhas = new Set(), pares = [];
+  saidas.sort((a, b) => a.data.localeCompare(b.data) || b.valor - a.valor);
+  for (const s of saidas) {
+    let melhor = null, melhorDist = 99;
+    for (const e of baldes.get(s.valor + '|' + (s.settled ? '1' : '0')) || []) {
+      if (usados.has(e) || e.contaN === s.contaN) continue; // outra conta
+      if (!s.hint && !e.hint) continue; // precisa indício de trânsito
+      const dist = Math.abs(s.dia - e.dia);
+      if (dist > 1) continue;
+      if (dist < melhorDist) { melhor = e; melhorDist = dist; if (dist === 0) break; }
+    }
+    if (melhor) {
+      usados.add(melhor); linhas.add(s.x); linhas.add(melhor.x);
+      if (s.x.ID) ids.add(String(s.x.ID));
+      if (melhor.x.ID) ids.add(String(melhor.x.ID));
+      pares.push({ saidaId: String(s.x.ID || ''), entradaId: String(melhor.x.ID || ''),
+        valor: s.valor, dataSaida: s.data, dataEntrada: melhor.data,
+        contaSaida: String(s.x.Conta || ''), contaEntrada: String(melhor.x.Conta || '') });
+    }
+  }
+  return { ids, linhas, pares, total: money(pares.reduce((a, p) => a + p.valor, 0)) };
+}
+
 export function summary(state, ym) {
   const tx = state.Lancamentos || [];
   const amt = x => Math.abs(amount(x.Valor) || 0);
+  // dinheiro que só mudou de conta própria fica fora dos totais do mês
+  const internos = detectarMovimentosInternos(state);
   const realizedMonth = tx.filter(x =>
     isSettled(x.Status) && !isCancelled(x.Status) &&
     String(x.Data || x.DataEfetivacao || '').slice(0, 7) === ym &&
-    !isTransferOrExcludedSummary(x));
+    !isTransferOrExcludedSummary(x) && !internos.linhas.has(x));
   const pendingMonth = tx.filter(x => {
     // pagamento de fatura pendente já entra como fatura no plano/previsão
     if (!isPending(x.Status) || isCancelled(x.Status) || isTransferOrExcludedSummary(x) || x.FaturaID) return false;
+    if (internos.linhas.has(x)) return false;
     return String(x.Vencimento || x.Data || x.Competencia || '').slice(0, 7) === ym;
   });
   const sum = (arr, type) => arr.filter(x => tipoNorm(x) === normalize(type))
@@ -277,6 +377,8 @@ export function summary(state, ym) {
   const entradas = sum(realizedMonth, 'Entrada'), saidas = sum(realizedMonth, 'Saída');
   const disponibilidade = accountBalances(state).filter(c => c.Ativa)
     .reduce((a, c) => a + amount(c.SaldoAtual), 0);
+  const paresDoMes = internos.pares.filter(p =>
+    p.dataSaida.slice(0, 7) === ym || p.dataEntrada.slice(0, 7) === ym);
   return {
     mes: ym, entradas: money(entradas), saidas: money(saidas),
     resultado: money(entradas - saidas),
@@ -286,6 +388,9 @@ export function summary(state, ym) {
     quantidade: realizedMonth.length,
     quantidadePendentePagar: pendingMonth.filter(x => isSaida(x)).length,
     quantidadePendenteReceber: pendingMonth.filter(x => isEntrada(x)).length,
+    // transparência: quanto só trocou de conta no mês (fora dos totais)
+    entreContasProprias: money(paresDoMes.reduce((a, p) => a + p.valor, 0)),
+    quantidadeEntreContas: paresDoMes.length,
     orcamentos: budgetSummary(state, ym)
   };
 }
@@ -384,12 +489,14 @@ export function competenciaFatura(dataCompraISO, diaFechamento) {
 export function gastoPorCategoriaMes(state, ym) {
   const map = {};
   const linked = linkedLaunchIds(state.ComprasCartao || []);
+  const internos = detectarMovimentosInternos(state);
   const add = (cat, v) => {
     const k = String(cat || 'Outros').trim() || 'Outros';
     map[k] = money((map[k] || 0) + v);
   };
   (state.Lancamentos || []).forEach(x => {
     if (!isSaida(x) || isCancelled(x.Status) || isExcludedLancamento(x) || isCardMirror(x)) return;
+    if (internos.linhas.has(x)) return; // só trocou de conta: não é gasto
     if (linked.has(String(x.ID || ''))) return;
     if (!isSettled(x.Status)) return;
     if (String(x.Data || x.DataEfetivacao || '').slice(0, 7) !== ym) return;
@@ -504,8 +611,10 @@ export function forecastMonths(state, hojeISO, meses = 6) {
   const saldoAtual = summary(state, hoje.slice(0, 7)).disponibilidade;
   const fim = addDays(hoje, meses * 31);
   const eventos = [];
+  const internosPrev = detectarMovimentosInternos(state);
   (state.Lancamentos || []).forEach(x => {
     if (!isPending(x.Status) || isCancelled(x.Status) || isExcludedLancamento(x) || isCardMirror(x)) return;
+    if (internosPrev.linhas.has(x)) return; // pendente entre contas não é conta a pagar/receber
     let venc = String(x.Vencimento || '').slice(0, 10);
     if (!isValidDateStr(venc)) venc = String(x.Data || '').slice(0, 10);
     if (!isValidDateStr(venc)) return;
@@ -676,8 +785,10 @@ export function paymentPlan(state, hojeISO, dias = 30) {
   const hoje = String(hojeISO).slice(0, 10);
   const limite = addDays(hoje, dias);
   const itens = [];
+  const internosPlano = detectarMovimentosInternos(state);
   (state.Lancamentos || []).forEach(x => {
     if (!isPending(x.Status) || isCancelled(x.Status) || isExcludedLancamento(x) || isCardMirror(x)) return;
+    if (internosPlano.linhas.has(x)) return; // saída pra outra conta própria não é conta a pagar
     if (!isSaida(x)) return;
     let venc = String(x.Vencimento || '').slice(0, 10);
     if (!isValidDateStr(venc)) venc = String(x.Data || '').slice(0, 10);
@@ -1359,6 +1470,8 @@ export function comprasDoLancamento(state, lancId) {
 export function statement(state, contaNome) {
   const conta = (state.Contas || []).find(c => normalize(c.Nome) === normalize(contaNome));
   const transfers = state.Transferencias || [];
+  // pares entre contas próprias ganham selo, mas MOVEM o saldo normalmente
+  const internos = detectarMovimentosInternos(state);
   // Igual à v2: a data do extrato é a da efetivação (baixa), com a data do
   // lançamento como reserva; transferência conta pela direção na conta
   // (destino entra, origem sai) e espelho de cartão fica fora.
@@ -1383,7 +1496,7 @@ export function statement(state, contaNome) {
       Descricao: x.Descricao, Categoria: x.Categoria, Tipo: x.Tipo,
       FormaPagamento: x.FormaPagamento, Status: x.Status,
       TransferenciaID: x.TransferenciaID || '', FaturaID: x.FaturaID || '',
-      DirecaoTransferencia: direcao,
+      DirecaoTransferencia: direcao, Interno: internos.linhas.has(x),
       Valor: money(sinal), SaldoApos: saldo };
   });
   return { conta: contaNome, saldoInicial: money(conta ? conta.SaldoInicial : 0),
