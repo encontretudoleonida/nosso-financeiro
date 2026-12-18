@@ -285,13 +285,14 @@ async function sbLoadAll(){
   // status do espelho diário banco -> planilha; falha aqui é visível, nunca silenciosa
   try {
     const rows = await sbFetch('/rest/v1/sync_status?select=*&order=executado_em.desc&limit=1');
-    syncStatus = rows?.[0] || { status: 'nunca', detalhe: 'Nenhuma sincronização registrada ainda.' };
+    syncStatus = rows?.[0] || { status: 'nunca', detalhe: 'Nenhuma sincronização registrada ainda: a planilha está com os dados da migração e os alertas das 08h/18h não mostram os lançamentos novos do app.' };
   } catch (e) {
-    // permission denied / tabela ausente = espelho ainda não configurado:
-    // aviso discreto na Administração, sem banner vermelho no dashboard.
+    // permission denied / tabela ausente = espelho ainda não configurado.
+    // O aviso fica VISÍVEL na tela inicial (syncBanner) até a primeira
+    // sincronização dar certo — falha/atraso do espelho nunca é silencioso.
     const naoConfigurado = /permission denied|does not exist|schema cache|404/i.test(e.message || '');
     syncStatus = naoConfigurado
-      ? { status: 'nao_configurado', detalhe: 'Espelho diário para a planilha ainda não configurado. Rode supabase/importacoes.sql no SQL Editor e configure o gatilho diário.' }
+      ? { status: 'nao_configurado', detalhe: 'Espelho diário para a planilha ainda não ativado: falta instalar o script de sincronização na planilha e ligar o gatilho diário (configuração única). Enquanto isso, a planilha e os alertas das 08h/18h não mostram os lançamentos novos do app.' }
       : { status: 'erro', detalhe: 'Não consegui ler o status da sincronização: ' + e.message };
   }
   } finally { carregandoDados = false; }
@@ -320,9 +321,15 @@ function syncBanner(){
   const atrasada = syncStatus.status === 'ok' && syncStatus.executado_em &&
     (Date.now() - Date.parse(syncStatus.executado_em)) > 36 * 3600 * 1000;
   if (syncStatus.status === 'ok' && !atrasada) return '';
-  // nunca rodou / ainda não configurado: sem banner (detalhe fica na Administração)
-  if (['nunca', 'nao_configurado', 'desconhecido'].includes(syncStatus.status)) return '';
-  return `<section class="card" role="alert"><p class="neg"><strong>⚠ Espelho da planilha ${atrasada ? 'atrasado' : 'com falha'}</strong></p>
+  // 'desconhecido' = status ainda não carregou: sem banner para não piscar
+  // um aviso falso durante o carregamento. Todos os outros estados
+  // (erro, atrasado, nunca rodou, não configurado) mostram o banner até
+  // a primeira sincronização bem-sucedida — nunca silencioso.
+  if (syncStatus.status === 'desconhecido') return '';
+  const rotulo = syncStatus.status === 'nunca' ? 'nunca rodou'
+    : syncStatus.status === 'nao_configurado' ? 'ainda não ativado'
+    : atrasada ? 'atrasado' : 'com falha';
+  return `<section class="card" role="alert"><p class="neg"><strong>⚠ Espelho da planilha ${rotulo}</strong></p>
     <p class="muted">${esc(syncStatus.detalhe || 'Confira em Mais > Espelho na planilha Google.')}</p></section>`;
 }
 function loadCache(){
